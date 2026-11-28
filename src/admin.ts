@@ -22,6 +22,10 @@ const FAVICON_PATH = path.join(__dirname, '..', 'admin', 'favicon.svg');
 const sseClients = new Set<http.ServerResponse>();
 const STARTED_AT = Date.now();
 const SSE_HEARTBEAT_MS = 30_000;
+// Minimum spacing between stats frames. Every stored event emits 'stats', and
+// building a frame runs a COUNT(*) over the events table, so bursts are
+// coalesced into at most one push per interval while the panel is open.
+const STATS_BROADCAST_INTERVAL_MS = 250;
 
 // Brute-force protection: track failed admin logins per IP and lock out an
 // address that exceeds the threshold for a cooldown period.
@@ -158,7 +162,7 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-export function getVersion(): string {
+function readVersion(): string {
   let version = 'unknown';
   try {
     const pkg = JSON.parse(
@@ -171,13 +175,19 @@ export function getVersion(): string {
   return version;
 }
 
+// Read once: /api/status, /api/health and every stats frame report it.
+const VERSION = readVersion();
+
+export function getVersion(): string {
+  return VERSION;
+}
+
 function getTunnelStatus(): { configured: boolean; healthy: boolean } {
   // Check if a tunnel token has been saved (either via env or admin panel).
   const tunnelToken = settings.getString('TUNNEL_TOKEN');
   if (!tunnelToken) {
     // Check if tunnel.env exists in the data volume.
     try {
-      const fs = require('fs');
       const tunnelEnvPath = settings.tunnelEnvPath;
       if (fs.existsSync(tunnelEnvPath)) {
         const content = fs.readFileSync(tunnelEnvPath, 'utf8').trim();
@@ -191,6 +201,20 @@ function getTunnelStatus(): { configured: boolean; healthy: boolean } {
     return { configured: false, healthy: false };
   }
   return { configured: true, healthy: true };
+}
+
+// Settings whose values must never be written to the audit log or echoed back
+// through it (tunnel token, ban-list token).
+const SECRET_SETTING_KEYS = new Set(SETTING_DEFS.filter((def) => def.secret).map((def) => def.key));
+
+// Audit entries persist in the database and are readable from the panel, so
+// secret values are redacted before the change is recorded.
+function redactSettings(values: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values)) {
+    out[key] = SECRET_SETTING_KEYS.has(key) ? '[redacted]' : value;
+  }
+  return out;
 }
 
 // Constant-time string comparison (hash both sides so lengths match).
@@ -215,16 +239,23 @@ function getStats(): Record<string, unknown> {
   };
 }
 
+let statsBroadcastTimer: NodeJS.Timeout | null = null;
+
 function broadcastStats(): void {
-  if (sseClients.size === 0) return;
-  const frame = `event: stats\ndata: ${JSON.stringify(getStats())}\n\n`;
-  for (const res of sseClients) {
-    try {
-      res.write(frame);
-    } catch {
-      // The 'close' handler removes dead clients; ignore write failures.
+  if (sseClients.size === 0 || statsBroadcastTimer) return;
+  statsBroadcastTimer = setTimeout(() => {
+    statsBroadcastTimer = null;
+    if (sseClients.size === 0) return;
+    const frame = `event: stats\ndata: ${JSON.stringify(getStats())}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(frame);
+      } catch {
+        // The 'close' handler removes dead clients; ignore write failures.
+      }
     }
-  }
+  }, STATS_BROADCAST_INTERVAL_MS);
+  statsBroadcastTimer.unref();
 }
 
 relayEvents.on('stats', broadcastStats);
@@ -416,8 +447,9 @@ export function startAdminServer(): http.Server {
       if (req.method === 'PUT' && pathname === '/api/settings') {
         const body = JSON.parse(await readBody(req)) as { values?: Record<string, unknown> };
         const ip = req.socket.remoteAddress ?? 'unknown';
-        auditLog('settings_change', ip, JSON.stringify(body.values));
-        const errors = settings.setMany(body.values ?? {});
+        const values = body.values ?? {};
+        auditLog('settings_change', ip, JSON.stringify(redactSettings(values)));
+        const errors = settings.setMany(values);
         if (Object.keys(errors).length > 0) {
           sendJson(res, 400, { errors });
           return;
@@ -451,6 +483,13 @@ export function startAdminServer(): http.Server {
       // carry attacker-influenced data (and would be rendered by the panel).
       // Log the detail server-side and reply with a generic message.
       error('[admin] request failed:', err);
+      // A failure after the response started (e.g. mid-stream) cannot be
+      // answered again; writing headers twice would throw and turn the error
+      // into an unhandled rejection.
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
       sendJson(res, 400, { error: 'Bad request' });
     }
   });

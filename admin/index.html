@@ -386,7 +386,6 @@ function renderStats(s) {
 // ------------------------------------------------- connection history sparkline
 const HISTORY_WINDOW_MS = 10 * 60 * 1000;
 const HISTORY = [];
-let lastSampleAt = 0;
 
 function pushSample(connections, t) {
   t = t || Date.now();
@@ -394,7 +393,6 @@ function pushSample(connections, t) {
   // Skip only duplicate values within a short window (an SSE push + the 1s
   // ticker firing together); never drop an actual change.
   if (last && last.connections === connections && t - last.t < 300) return;
-  lastSampleAt = t;
   HISTORY.push({ t, connections });
   while (HISTORY.length && t - HISTORY[0].t > HISTORY_WINDOW_MS) HISTORY.shift();
   if (HISTORY.length > 720) HISTORY.splice(0, HISTORY.length - 720);

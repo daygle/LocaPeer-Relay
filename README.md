@@ -178,6 +178,7 @@ The admin server exposes a Prometheus-compatible metrics endpoint at
 - `relay_connections` - current active WebSocket connections
 - `relay_connections_seen_max` - peak connections since startup
 - `relay_events_total` - total events stored in the database
+- `relay_bans_active` - IP addresses currently banned
 - `relay_db_size_bytes` - database file size
 - `relay_uptime_seconds` - relay uptime
 
@@ -367,23 +368,49 @@ Notes:
 | NIP | Description |
 |---|---|
 | [01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol flow (EVENT, REQ, CLOSE, NOTICE, EOSE, OK) |
+| [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5), scoped to the deleting author |
+| [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay information document (`Accept: application/nostr+json`) |
 
 ## LocaPeer event kinds
 
-The relay stores all event kinds including LocaPeer's custom ones:
+The relay stores all event kinds (0-65535) including LocaPeer's custom ones.
+The table matches `NostrEventKind` in the LocaPeer app, so a LocaPeer client
+subscribes to, and re-publishes, everything this relay accepts:
 
 | Kind | Name |
 |---|---|
-| 1 | HEARTBEAT |
-| 4 | ENCRYPTED_DM |
-| 10001 | READ_RECEIPT |
-| 10002 | TYPING |
-| 10003 | PURGE_REQUEST |
-| 10004 | MESSAGE_PURGE_REQUEST |
-| 10005 | DELIVERY_ACK |
-| 10006 | SUPERVISED_UNLOCK_REQUEST |
-| 10007 | SUPERVISED_UNLOCK_RESPONSE |
-| 30000 | SOS_ALERT |
+| 5 | EVENT_DELETION (NIP-09) |
+| 44 | ENCRYPTED_DM |
+| 1040 | HEARTBEAT |
+| 1041 | SOS_ALERT |
+| 1042 | TRACK_REQUEST |
+| 1043 | TRACK_ACCEPT |
+| 1044 | PEER_REMOVED |
+| 1045 | PURGE_REQUEST |
+| 1046 | MESSAGE_PURGE_REQUEST |
+| 1047 | DELIVERY_ACK |
+| 1048 | READ_RECEIPT |
+| 1049 | SUPERVISED_UNLOCK_REQUEST |
+| 1050 | SUPERVISED_UNLOCK_RESPONSE |
+| 1051 | DELETE_MY_MESSAGES |
+| 1052 | DELETE_MY_LOCATION |
+| 1053 | TYPING |
+| 1054 | TRACK_DECLINE |
+| 1055 | SUPERVISED_REGISTER |
+| 1056 | SUPERVISED_REGISTER_ACCEPT |
+| 1057 | SUPERVISED_REGISTER_DECLINE |
+| 1058 | TRACKING_ALERT |
+| 1059 | CIRCLE_LEAVE |
+| 1060 | LIVE_VIEW_REQUEST |
+| 1061-1069 | Supervised-mode state changes (invite/response, end, disable, wipe notice, contact add, settings summary) |
+| 1070 | MESSAGE_REACTION |
+| 1071 | CIRCLE_DISBAND |
+| 1072 | SHARING_PAUSED |
+
+Every LocaPeer subscription uses a `#p` tag filter on the recipient's pubkey
+with `kinds` and `since`; the relay supports those filters (plus `ids`,
+`authors`, `until` and `limit`, with id/author prefixes). A single REQ returns
+at most 1000 events, which is exactly the catch-up `limit` the app asks for.
 
 ## License
 

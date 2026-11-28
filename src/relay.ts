@@ -15,7 +15,11 @@ import { log, error } from './log';
 // Largest WebSocket frame accepted; also the ceiling for MAX_EVENT_SIZE.
 const WS_MAX_PAYLOAD = 1024 * 1024;
 
-// Maximum consecutive rate-limit violations before a connection is closed.
+// Lower bound for the consecutive rate-limit violations that close a
+// connection. The effective ceiling also covers a full burst: LocaPeer re-sends
+// its whole outbox when a socket opens, and a client that was offline with a
+// long queue must be throttled (its events are retried on "rate-limited:" OKs)
+// rather than disconnected and eventually auto-banned as a flooder.
 const RATE_LIMIT_MAX_VIOLATIONS = 10;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
@@ -319,7 +323,8 @@ function enforceRateLimit(client: Client, data: unknown): boolean {
   if (eventId) {
     send(client.ws, ['OK', eventId, false, 'rate-limited: slow down']);
   }
-  if (client.violations >= RATE_LIMIT_MAX_VIOLATIONS) {
+  const closeAfter = Math.max(RATE_LIMIT_MAX_VIOLATIONS, settings.getInt('RATE_LIMIT_BURST'));
+  if (client.violations >= closeAfter) {
     send(client.ws, ['NOTICE', 'error: rate limit exceeded, closing connection']);
     client.ws.close();
     if (!client.floodClosed) {

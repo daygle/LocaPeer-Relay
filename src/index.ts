@@ -1,5 +1,5 @@
 import { createRelay, terminateAllConnections } from './relay';
-import { startAdminServer, getVersion } from './admin';
+import { startAdminServer } from './admin';
 import { log, error } from './log';
 
 const PORT = parseInt(process.env.PORT ?? '7777', 10);

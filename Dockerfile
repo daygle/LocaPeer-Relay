@@ -14,7 +14,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-# Drop build-only packages (TypeScript, ts-node, type definitions); the native
+# Drop build-only packages (TypeScript, tsx/esbuild, type definitions); the native
 # addon installed above stays in node_modules. Its compiler intermediates
 # (obj.target) are not needed at runtime, so they are removed as well.
 RUN npm prune --omit=dev \

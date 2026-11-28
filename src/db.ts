@@ -228,6 +228,7 @@ export const DELETION_KIND = 5;
 const deleteReferencedEvent = db.prepare(
   `DELETE FROM events WHERE id = ? AND pubkey = ? AND kind != ${DELETION_KIND}`
 );
+const eventExistsStmt = db.prepare('SELECT 1 FROM events WHERE id = ?');
 const deletionExists = db.prepare(`
   SELECT 1 FROM tags t JOIN events e ON e.id = t.event_id
   WHERE t.name = 'e' AND t.value = ? AND e.kind = ${DELETION_KIND} AND e.pubkey = ?
@@ -250,8 +251,7 @@ export function isDeleted(event: NostrEvent): boolean {
 }
 
 export function eventExists(id: string): boolean {
-  const row = db.prepare('SELECT 1 FROM events WHERE id = ?').get(id);
-  return row != null;
+  return eventExistsStmt.get(id) != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +420,10 @@ export function auditLog(action: string, ip: string | null, detail: string | nul
 }
 
 export function getAuditLog(limit: number = 100): Array<{ ts: number; action: string; ip: string | null; detail: string | null }> {
-  return recentAudit.all(Math.min(limit, 500)) as Array<{ ts: number; action: string; ip: string | null; detail: string | null }>;
+  // A missing or malformed ?limit (e.g. NaN) falls back to the default
+  // instead of binding NaN, which SQLite treats as an unlimited LIMIT.
+  const rows = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 100;
+  return recentAudit.all(rows) as Array<{ ts: number; action: string; ip: string | null; detail: string | null }>;
 }
 
 

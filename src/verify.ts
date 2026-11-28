@@ -38,7 +38,10 @@ export function validateEvent(event: unknown): event is NostrEvent {
     typeof e.id !== 'string' || !HEX64.test(e.id) ||
     typeof e.pubkey !== 'string' || !HEX64.test(e.pubkey) ||
     typeof e.created_at !== 'number' || !Number.isInteger(e.created_at) || e.created_at < 0 ||
-    typeof e.kind !== 'number' || !Number.isInteger(e.kind) ||
+    // NIP-01 defines kind as a 16-bit unsigned integer; LocaPeer rejects
+    // anything outside 0..65535, so accepting it here would only store events
+    // its own clients refuse to read.
+    typeof e.kind !== 'number' || !Number.isInteger(e.kind) || e.kind < 0 || e.kind > 65535 ||
     typeof e.content !== 'string' ||
     typeof e.sig !== 'string' || !HEX128.test(e.sig)
   ) {
