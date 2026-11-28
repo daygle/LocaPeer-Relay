@@ -1043,27 +1043,48 @@ test('admin API: a burst of stored events is coalesced into stats frames with th
   assert.ok(initial, 'expected an initial stats frame');
   assert.equal(initial.events, 0, 'expected an empty database');
 
+  // The relay coalesces stats frames inside this window (src/admin.ts); read it
+  // from the built file the relay actually runs so the bound tracks the code.
+  const windowMatch = /STATS_BROADCAST_INTERVAL_MS\s*=\s*(\d+)/.exec(
+    fs.readFileSync(path.join(__dirname, '..', 'dist', 'admin.js'), 'utf8')
+  );
+  assert.ok(windowMatch, 'expected the stats coalescing window in dist/admin.js');
+  const coalesceWindowMs = parseInt(windowMatch[1], 10);
+
   // Store a burst of events while the stream is open. The events are sent in
-  // small batches across separate event-loop turns (~300 ms in total, inside a
-  // single coalescing window), so an uncoalesced implementation pushes one
-  // frame per batch/event while the coalesced relay pushes only a few.
+  // small batches across separate event-loop turns (a few hundred ms, i.e. a
+  // few coalescing windows), so an uncoalesced implementation pushes one frame
+  // per batch/event while the coalesced relay pushes roughly one per window.
   const client = await connect();
   const burst = Array.from({ length: 60 }, (_, i) => makeEvent({ content: `coalesce ${i}` }));
+  const burstStartedAt = Date.now();
   for (let i = 0; i < burst.length; i += 3) {
     for (const e of burst.slice(i, i + 3)) client.ws.send(JSON.stringify(['EVENT', e]));
     await wait(15);
   }
+  const burstElapsedMs = Date.now() - burstStartedAt;
   const stored = await waitFor(
     () => burst.every((e) => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
     15000
   );
   assert.equal(stored, true, 'expected every event to be stored');
 
-  // Read frames until one reports the final count. Coalescing needs a handful;
-  // a frame per batch or per event would need ~20-60 and fail the bound below.
+  // Frame bound derived from the coalescing window and the burst's measured
+  // span: at most one frame per window the burst spans, plus slack for a window
+  // straddling its edges, the connection frame, and the trailing flush. A
+  // zero window coalesces nothing, so it permits no frames at all.
+  const windowsSpanned = coalesceWindowMs > 0 ? Math.ceil(burstElapsedMs / coalesceWindowMs) : 0;
+  const frameBudget = coalesceWindowMs > 0 ? windowsSpanned + 3 : 0;
+  assert.ok(
+    frameBudget < burst.length / 2,
+    `coalescing budget ${frameBudget} is not well below one frame per event`
+  );
+
+  // Read frames until one reports the final count. Coalescing needs about one
+  // per window; a frame per batch or per event would need 20-60 and fail below.
   let frames = 0;
   let last = null;
-  while (frames < 60) {
+  while (frames < burst.length) {
     const frame = await nextStats();
     assert.ok(frame, 'the stats stream ended before reporting the final count');
     frames += 1;
@@ -1073,7 +1094,10 @@ test('admin API: a burst of stored events is coalesced into stats frames with th
   assert.ok(last, 'expected at least one stats frame');
   assert.equal(last.events, burst.length, 'expected the frame to carry the latest event count');
   assert.ok(last.connections >= 1, 'expected the frame to carry the live connection count');
-  assert.ok(frames <= 10, `expected coalesced stats frames, got ${frames} for ${burst.length} events`);
+  assert.ok(
+    frames <= frameBudget,
+    `expected at most ${frameBudget} coalesced stats frames (window ${coalesceWindowMs} ms over ${burstElapsedMs} ms), got ${frames} for ${burst.length} events`
+  );
 
   try { await reader.cancel(); } catch { /* best-effort */ }
   client.ws.close();
