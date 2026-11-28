@@ -459,6 +459,52 @@ test('rejects connections over the max-connections cap', async (t) => {
   first.ws.close();
 });
 
+test('a large outbox flush is throttled, not disconnected and flood-banned', async (t) => {
+  // LocaPeer re-sends its whole outbox when a socket opens. A 150-event flush
+  // against a burst of 100 must throttle the excess with "rate-limited:" OKs
+  // (the app retries those) and keep the connection open. Closing it would
+  // count as flooding - 5 strikes - and AUTOBAN_STRIKES=3 means that single
+  // close would ban the address outright.
+  const relay = await startRelay({
+    RATE_LIMIT_MESSAGES: '1',
+    RATE_LIMIT_BURST: '100',
+    AUTOBAN_STRIKES: '3',
+  });
+  t.after(() => relay.kill());
+
+  const realIp = { 'CF-Connecting-IP': '203.0.113.77' };
+  const client = await connect(PORT, realIp);
+  const events = Array.from({ length: 150 }, (_, i) => makeEvent({ content: `outbox ${i}` }));
+  for (const e of events) client.ws.send(JSON.stringify(['EVENT', e]));
+
+  const answered = await waitFor(
+    () => events.every((e) => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id)),
+    15000
+  );
+  assert.equal(answered, true, 'expected every flushed EVENT to be answered');
+
+  const accepted = client.messages.filter((m) => m[0] === 'OK' && m[2] === true).length;
+  const limited = client.messages.filter((m) => m[0] === 'OK' && m[2] === false && /^rate-limited:/.test(m[3])).length;
+  assert.ok(accepted >= 100, `expected the whole burst to be accepted, got ${accepted}`);
+  assert.ok(limited >= 1, 'expected the excess to be answered with a retryable rate-limited OK');
+  assert.equal(accepted + limited, events.length, 'expected every EVENT to be accepted or rate-limited');
+
+  // Give any (incorrect) close a moment to land before checking.
+  await wait(200);
+  assert.equal(client.ws.readyState, WebSocket.OPEN, 'a throttled backlog flush must not close the connection');
+  assert.equal(
+    noticesOf(client.messages).some((n) => n.includes('closing connection')),
+    false,
+    'expected no flood-close NOTICE'
+  );
+
+  // No flood strike was recorded: the same address can still connect. A flood
+  // close would have applied 5 strikes and banned it (threshold is 3).
+  assert.equal(await upgradeOutcome(realIp), 'open', 'expected the flushing IP not to be banned');
+  assert.equal(relay.alive(), true, 'server must survive a throttled backlog flush');
+  client.ws.close();
+});
+
 test('rate limits messages per connection and closes after repeated violations', async (t) => {
   const relay = await startRelay({ RATE_LIMIT_MESSAGES: '60', RATE_LIMIT_BURST: '5' });
   t.after(() => relay.kill());
@@ -941,6 +987,37 @@ test('admin API: saving the tunnel token writes tunnel.env next to the database'
   });
   assert.equal(ok.res.status, 200);
   assert.match(fs.readFileSync(envPath, 'utf8'), /TUNNEL_TOKEN=tok-123/);
+});
+
+test('admin API: audit log redacts secret settings', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  const ok = await adminFetch(adminPort, '/api/settings', {
+    method: 'PUT',
+    headers: { Authorization: adminAuth(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      values: {
+        TUNNEL_TOKEN: 'tok-secret-value',
+        BANLIST_TOKEN: 'ban-secret-value',
+        RELAY_NAME: 'Audit Relay',
+      },
+    }),
+  });
+  assert.equal(ok.res.status, 200);
+
+  const audit = await adminFetch(adminPort, '/api/audit', { headers: { Authorization: adminAuth() } });
+  assert.equal(audit.res.status, 200);
+  const change = audit.body.entries.find((e) => e.action === 'settings_change');
+  assert.ok(change, 'expected a settings_change audit entry');
+
+  const detail = change.detail;
+  assert.equal(detail.includes('tok-secret-value'), false, 'tunnel token must not be logged');
+  assert.equal(detail.includes('ban-secret-value'), false, 'ban list token must not be logged');
+  assert.equal((detail.match(/\[redacted\]/g) || []).length, 2, 'expected both secrets to be redacted');
+  assert.equal(detail.includes('Audit Relay'), true, 'non-secret settings stay readable');
 });
 
 test('admin API: health endpoint is unauthenticated and reflects live state', async (t) => {
