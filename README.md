@@ -34,7 +34,7 @@ All settings are environment variables:
 | `IP_CONNECT_BURST` | `10` | Max burst of new connections from a single IP before throttling starts (shared across processes) |
 | `TRUST_CF_CONNECTING_IP` | `1` | Use the real client address from Cloudflare's `CF-Connecting-IP` header for the per-IP limits. Only honoured when the direct peer is a loopback or private address (e.g. the `cloudflared` container), so internet clients can't spoof it. Set to `0` to always use the socket address |
 | `RATE_LIMIT_MESSAGES` | `60` | Max messages per second per connection (token refill rate) |
-| `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts |
+| `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts. A connection that keeps sending past its burst is disconnected after `max(10, RATE_LIMIT_BURST)` consecutive throttled messages, which counts as message flooding (5 strikes, see [Auto-ban](#auto-ban)) |
 | `AUTOBAN_ENABLED` | `1` | Automatically ban misbehaving IPs (see [Auto-ban](#auto-ban)); `0` disables |
 | `AUTOBAN_STRIKES` | `20` | Strikes within the window that trigger a ban |
 | `AUTOBAN_WINDOW_SECONDS` | `300` | Window in which strikes add up |

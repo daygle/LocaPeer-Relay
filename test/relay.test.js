@@ -528,6 +528,66 @@ test('rate limits messages per connection and closes after repeated violations',
   assert.equal(relay.alive(), true, 'server must survive rate-limited clients');
 });
 
+test('a sustained flood past the burst-scaled ceiling disconnects and flood-strikes the IP', async (t) => {
+  // Burst 50 means the close ceiling is max(10, 50) = 50 consecutive throttled
+  // messages. A client that stops there is throttled, not punished; one that
+  // keeps going must still be disconnected and take the 5-strike flood penalty
+  // (AUTOBAN_STRIKES=5, so that single penalty bans the address).
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '1',
+    RATE_LIMIT_BURST: '50',
+    AUTOBAN_STRIKES: '5',
+  });
+  t.after(() => relay.kill());
+
+  const realIp = { 'CF-Connecting-IP': '203.0.113.88' };
+  const client = await connect(PORT, realIp);
+  const closed = new Promise((resolve) => {
+    client.ws.on('close', () => resolve(true));
+    setTimeout(() => resolve(false), 5000);
+  });
+  const limitedCount = () =>
+    client.messages.filter((m) => m[0] === 'OK' && m[2] === false && /^rate-limited:/.test(m[3])).length;
+  const closingNotice = () => noticesOf(client.messages).some((n) => n.includes('closing connection'));
+
+  // Use the whole burst, then add the 10 violations that used to be the fixed
+  // ceiling: the burst-scaled ceiling must keep the connection open here.
+  const burst = Array.from({ length: 50 }, (_, i) => makeEvent({ content: `flood a${i}` }));
+  for (const e of burst) client.ws.send(JSON.stringify(['EVENT', e]));
+  const burstAccepted = await waitFor(
+    () => burst.every((e) => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
+    10000
+  );
+  assert.equal(burstAccepted, true, 'expected the whole burst to be accepted');
+
+  const pastOldCeiling = Array.from({ length: 10 }, (_, i) => makeEvent({ content: `flood b${i}` }));
+  for (const e of pastOldCeiling) client.ws.send(JSON.stringify(['EVENT', e]));
+  assert.equal(await waitFor(() => limitedCount() >= 10, 5000), true, 'expected 10 rate-limited messages');
+  await wait(150);
+  assert.equal(client.ws.readyState, WebSocket.OPEN, 'the burst-scaled ceiling must allow more than 10 violations');
+  assert.equal(closingNotice(), false, 'expected no flood close yet');
+
+  // Keep flooding up to the ceiling; the connection must then be dropped.
+  const beyondCeiling = Array.from({ length: 50 }, (_, i) => makeEvent({ content: `flood c${i}` }));
+  for (const e of beyondCeiling) client.ws.send(JSON.stringify(['EVENT', e]));
+  assert.equal(await closed, true, 'expected a sustained flood to be disconnected');
+  assert.equal(closingNotice(), true, 'expected the flood-close NOTICE');
+
+  // A flood close applies 5 strikes; AUTOBAN_STRIKES=5 means the address is
+  // banned, so the next upgrade is refused before the handshake.
+  assert.equal(await upgradeOutcome(realIp), 403, 'expected the flooding IP to be banned');
+
+  await setupAdmin(adminPort);
+  const bans = await adminFetch(adminPort, '/api/bans', { headers: { Authorization: adminAuth() } });
+  assert.equal(bans.res.status, 200);
+  const ban = bans.body.bans.find((b) => b.ip === '203.0.113.88');
+  assert.ok(ban, 'expected the IP to be in the active ban list');
+  assert.equal(ban.reason, 'message flooding');
+  assert.equal(relay.alive(), true, 'server must survive a sustained flood');
+});
+
 test('limits concurrent connections per IP', async (t) => {
   const relay = await startRelay({ MAX_CONNECTIONS_PER_IP: '1' });
   t.after(() => relay.kill());

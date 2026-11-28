@@ -89,7 +89,7 @@ export const SETTING_DEFS: SettingDef[] = [
     max: 100000,
     group: 'Rate Limiting',
     label: 'Message Burst per Connection',
-    help: 'How many messages a connection may send at once before throttling starts.',
+    help: 'How many messages a connection may send at once before throttling starts. A connection that keeps sending past the burst is disconnected after max(10, this value) consecutive throttled messages, which counts as message flooding (5 auto-ban strikes).',
   },
   {
     key: 'AUTOBAN_ENABLED',
