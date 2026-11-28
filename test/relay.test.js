@@ -1002,6 +1002,83 @@ test('admin API: stats stream pushes an initial frame and updates on connection 
   try { await reader.cancel(); } catch { /* best-effort */ }
 });
 
+test('admin API: a burst of stored events is coalesced into stats frames with the latest counts', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+  });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  const res = await fetch(`http://127.0.0.1:${adminPort}/api/stats/stream`, {
+    headers: { Authorization: adminAuth() },
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  async function nextStats(timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const idx = buffer.indexOf('\n\n');
+      if (idx !== -1) {
+        const frame = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        if (frame.startsWith('event: stats')) return JSON.parse(frame.split('data: ')[1]);
+        continue; // keepalive comment
+      }
+      const { done, value } = await reader.read();
+      if (done) return null;
+      buffer += decoder.decode(value, { stream: true });
+    }
+    return null;
+  }
+
+  const initial = await nextStats();
+  assert.ok(initial, 'expected an initial stats frame');
+  assert.equal(initial.events, 0, 'expected an empty database');
+
+  // Store a burst of events while the stream is open. The events are sent in
+  // small batches across separate event-loop turns (~300 ms in total, inside a
+  // single coalescing window), so an uncoalesced implementation pushes one
+  // frame per batch/event while the coalesced relay pushes only a few.
+  const client = await connect();
+  const burst = Array.from({ length: 60 }, (_, i) => makeEvent({ content: `coalesce ${i}` }));
+  for (let i = 0; i < burst.length; i += 3) {
+    for (const e of burst.slice(i, i + 3)) client.ws.send(JSON.stringify(['EVENT', e]));
+    await wait(15);
+  }
+  const stored = await waitFor(
+    () => burst.every((e) => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
+    15000
+  );
+  assert.equal(stored, true, 'expected every event to be stored');
+
+  // Read frames until one reports the final count. Coalescing needs a handful;
+  // a frame per batch or per event would need ~20-60 and fail the bound below.
+  let frames = 0;
+  let last = null;
+  while (frames < 60) {
+    const frame = await nextStats();
+    assert.ok(frame, 'the stats stream ended before reporting the final count');
+    frames += 1;
+    last = frame;
+    if (frame.events >= burst.length) break;
+  }
+  assert.ok(last, 'expected at least one stats frame');
+  assert.equal(last.events, burst.length, 'expected the frame to carry the latest event count');
+  assert.ok(last.connections >= 1, 'expected the frame to carry the live connection count');
+  assert.ok(frames <= 10, `expected coalesced stats frames, got ${frames} for ${burst.length} events`);
+
+  try { await reader.cancel(); } catch { /* best-effort */ }
+  client.ws.close();
+});
+
 test('admin API: serves the panel with a strict CSP and no-store caching', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
