@@ -179,6 +179,15 @@ export function eventBytes(event: NostrEvent): number {
   return Buffer.byteLength(event.content) + tags + FRAME_OVERHEAD_BYTES;
 }
 
+// A row measured by the sizing scan: its id and sort key plus the bytes it will
+// take. Only these survive between pages, so a window of candidates costs a few
+// KB per stream instead of holding event bodies.
+interface EventCandidate {
+  id: string;
+  createdAt: number;
+  size: number;
+}
+
 // Stream a REQ result set page by page, newest first. Each filter keeps its own
 // `limit`, and the global MAX_QUERY_LIMIT cap still applies across the union.
 // Pages are read with a (created_at, id) keyset cursor so events sharing a
@@ -186,9 +195,14 @@ export function eventBytes(event: NostrEvent): number {
 //
 // `pageBudget` is consulted before every page and returns the bytes the caller
 // can still retain. A page is selected by size rather than by an estimate: the
-// scan reads only ids and sizes, takes the longest run of rows that fits the
-// budget, and hydrates just those. That way a mixed filter cannot hand back 50
-// huge events because the previous page happened to be small.
+// scan measures rows and takes the longest run that fits, and only those rows
+// are hydrated. That way a mixed filter cannot hand back 50 huge events because
+// the previous page happened to be small.
+//
+// Measuring a row means touching its content, so candidates that do not fit are
+// kept in `pending` for the next page rather than being scanned again. Each row's
+// body is read once to measure it and once to send it, instead of once per page
+// attempt (which was up to ~50x for a page that only fits a few large events).
 export function* iterateEventPages(
   filters: Filter[],
   pageBudget: () => number
@@ -199,8 +213,12 @@ export function* iterateEventPages(
     const limit = Math.min(filter.limit ?? MAX_QUERY_LIMIT, MAX_QUERY_LIMIT);
     let fetched = 0;
     let cursor: { createdAt: number; id: string } | null = null;
+    // Measured rows that have not been returned yet, in result order.
+    let pending: EventCandidate[] = [];
 
-    while (fetched < limit && seen.size < MAX_QUERY_LIMIT) {
+    // Read the next window of candidates, newest first, continuing after the
+    // last row already measured. Returns false when the filter is exhausted.
+    const fillPending = (): boolean => {
       // Params for the JOIN clauses and the WHERE clause are collected
       // separately because JOINs appear before WHERE in the SQL text, and
       // positional placeholders are bound in that textual order.
@@ -258,32 +276,49 @@ export function* iterateEventPages(
         content_bytes: number;
         tag_bytes: number;
       }[];
-      if (!rows.length) break;
+      if (!rows.length) return false;
 
-      // Pick a prefix of the scan that fits the caller's byte budget, skipping
-      // rows another filter already returned. At least one row always goes in,
-      // so a single event larger than the remaining budget still makes progress.
+      cursor = { createdAt: rows[rows.length - 1].created_at, id: rows[rows.length - 1].id };
+      pending = rows
+        .filter((row) => !seen.has(row.id))
+        .map((row) => ({
+          id: row.id,
+          createdAt: row.created_at,
+          size: row.content_bytes + row.tag_bytes + FRAME_OVERHEAD_BYTES,
+        }));
+      return true;
+    };
+
+    while (fetched < limit && seen.size < MAX_QUERY_LIMIT) {
+      // Take candidates until the caller's byte budget is spent, reading another
+      // window when the cached ones run out so pages are not cut short at window
+      // boundaries. At least one row always goes in, so a single event larger
+      // than the remaining budget still makes progress.
       const budget = Math.max(1, Math.floor(pageBudget()));
-      const picked: string[] = [];
+      const picked: EventCandidate[] = [];
       let used = 0;
-      for (const row of rows) {
-        if (seen.has(row.id)) continue;
-        const size = row.content_bytes + row.tag_bytes + FRAME_OVERHEAD_BYTES;
-        if (picked.length > 0 && used + size > budget) break;
-        picked.push(row.id);
-        used += size;
+      while (fetched < limit) {
+        if (!pending.length) {
+          if (!fillPending()) break;
+          if (!pending.length) continue; // the whole window was already returned
+        }
+        const candidate = pending[0];
+        if (picked.length > 0 && used + candidate.size > budget) break;
+        pending.shift();
+        picked.push(candidate);
+        used += candidate.size;
         fetched += 1;
-        cursor = { createdAt: row.created_at, id: row.id };
       }
-      if (!picked.length) continue;
+      if (!picked.length) break;
 
+      const ids = picked.map((candidate) => candidate.id);
       const hydrated = prepare(
-        `SELECT * FROM events WHERE id IN (${picked.map(() => '?').join(',')})`
-      ).all(...picked) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
+        `SELECT * FROM events WHERE id IN (${ids.map(() => '?').join(',')})`
+      ).all(...ids) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
       const byId = new Map(hydrated.map((row) => [row.id, row]));
 
       const page: NostrEvent[] = [];
-      for (const id of picked) {
+      for (const id of ids) {
         const row = byId.get(id);
         if (!row) continue; // deleted by a NIP-09 event between the two reads
         const event = { ...row, tags: JSON.parse(row.tags) };
