@@ -2,7 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { randomBytes } = require('node:crypto');
+const Database = require('better-sqlite3');
 const { schnorr } = require('@noble/curves/secp256k1.js');
 const { hexToBytes } = require('@noble/curves/utils.js');
 
@@ -347,5 +349,66 @@ test('NIP-11 advertises NIP-09 and the event size limit', async (t) => {
   assert.ok(info.supported_nips.includes(9));
   assert.equal(info.limitation.max_content_length, 524288);
   assert.equal(info.limitation.max_limit, 1000);
+});
+
+test('NIP-01: ephemeral events are broadcast but never stored', async (t) => {
+  const relay = await startRelay({}, { keepDbFiles: true });
+  t.after(() => relay.kill());
+
+  const publisher = await connect();
+  const subscriber = await connect();
+  subscriber.ws.send(JSON.stringify(['REQ', 'eph', { kinds: [20001] }]));
+  await waitFor(() => subscriber.messages.some((m) => m[0] === 'EOSE' && m[1] === 'eph'));
+
+  const event = makeEvent({ kind: 20001, content: 'ephemeral ping' });
+  publisher.ws.send(JSON.stringify(['EVENT', event]));
+  assert.equal(
+    await waitFor(() => publisher.messages.some((m) => m[0] === 'OK' && m[1] === event.id)),
+    true,
+    'expected an OK for an ephemeral event'
+  );
+  const ack = publisher.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ack[2], true, 'an ephemeral event is accepted, just not stored');
+
+  // A live subscription receives it...
+  assert.equal(
+    await waitFor(() =>
+      subscriber.messages.some((m) => m[0] === 'EVENT' && m[1] === 'eph' && m[2].id === event.id)
+    ),
+    true,
+    'expected the ephemeral event to reach live subscribers'
+  );
+
+  // ...but a REQ issued afterwards must not return it.
+  const late = await connect();
+  late.ws.send(JSON.stringify(['REQ', 'late', { ids: [event.id] }]));
+  assert.equal(
+    await waitFor(() => late.messages.some((m) => m[0] === 'EOSE' && m[1] === 'late')),
+    true,
+    'expected EOSE'
+  );
+  assert.equal(
+    late.messages.some((m) => m[0] === 'EVENT' && m[1] === 'late'),
+    false,
+    'a REQ must not return an ephemeral event'
+  );
+
+  publisher.ws.close();
+  subscriber.ws.close();
+  late.ws.close();
+  await relay.kill();
+
+  const db = new Database(relay.dbPath, { readonly: true });
+  const events = db.prepare('SELECT COUNT(*) AS n FROM events WHERE id = ?').get(event.id).n;
+  const tags = db.prepare('SELECT COUNT(*) AS n FROM tags WHERE event_id = ?').get(event.id).n;
+  const sizes = db.prepare('SELECT COUNT(*) AS n FROM event_sizes WHERE event_id = ?').get(event.id).n;
+  db.close();
+  for (const file of [relay.dbPath, relay.dbPath + '-wal', relay.dbPath + '-shm']) {
+    fs.rmSync(file, { force: true });
+  }
+
+  assert.equal(events, 0, 'the ephemeral event must not be stored');
+  assert.equal(tags, 0, 'no tags may be stored for it');
+  assert.equal(sizes, 0, 'no size row may be stored for it');
 });
 

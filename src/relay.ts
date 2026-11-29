@@ -433,6 +433,15 @@ function handleEvent(client: Client, data: unknown[]): void {
     return;
   }
 
+  // NIP-01: ephemeral events (kinds 20000-29999) are delivered to live
+  // subscribers but never stored, so no REQ can return them and a restart
+  // loses them.
+  if (event.kind >= 20000 && event.kind < 30000) {
+    send(client.ws, ['OK', event.id, true, '']);
+    broadcastEvent(event);
+    return;
+  }
+
   if (eventExists(event.id)) {
     send(client.ws, ['OK', event.id, true, 'duplicate: already have this event']);
     return;
