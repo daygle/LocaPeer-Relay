@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { randomBytes } = require('node:crypto');
 const WebSocket = require('ws');
 
 const {
@@ -381,5 +382,43 @@ test('pings idle clients and drops ones that do not answer', async (t) => {
   assert.equal(responsive.ws.readyState, WebSocket.OPEN, 'expected responsive client to stay connected');
 
   responsive.ws.close();
+});
+
+test('limits one author across connections, whatever address they use', async (t) => {
+  const relay = await startRelay({ AUTHOR_EVENT_LIMIT: '3', AUTHOR_EVENT_WINDOW_SECONDS: '60' });
+  t.after(() => relay.kill());
+
+  const a = await connect();
+  const b = await connect();
+  const priv = randomBytes(32);
+  const send = async (client, event) => {
+    const from = client.messages.length;
+    client.ws.send(JSON.stringify(['EVENT', event]));
+    await waitFor(() => client.messages.slice(from).some((m) => m[0] === 'OK' && m[1] === event.id));
+    return client.messages.slice(from).find((m) => m[0] === 'OK' && m[1] === event.id);
+  };
+
+  // Three events from one key are accepted, split over two connections.
+  for (let i = 0; i < 3; i++) {
+    const event = makeEvent({ priv, content: `quota ${i}` });
+    const ack = await send(i % 2 ? b : a, event);
+    assert.equal(ack[2], true, `event ${i} should be accepted`);
+  }
+
+  // The fourth is refused on the other connection, so a second address (or
+  // connection) does not buy a second allowance.
+  const limited = await send(b, makeEvent({ priv, content: 'quota 3' }));
+  assert.equal(limited[2], false, 'the author quota must apply across connections');
+  assert.match(limited[3], /rate-limited/);
+
+  // The quota is per key: another author is unaffected.
+  assert.equal((await send(a, makeEvent({ content: 'other author' })))[2], true);
+
+  // Deletions are exempt, so an author over quota can still retract events.
+  const deletion = makeEvent({ priv, kind: 5, content: '', tags: [['e', 'f'.repeat(64)]] });
+  assert.equal((await send(a, deletion))[2], true, 'kind-5 deletions must not be quota-limited');
+
+  a.ws.close();
+  b.ws.close();
 });
 

@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -58,6 +58,9 @@ const CONN_LEASE_HEARTBEAT_MS = 20_000;
 
 // How often to prune idle per-IP rate state from the database.
 const IP_STATE_PRUNE_INTERVAL_MS = 60_000;
+// Longer than the largest allowed AUTHOR_EVENT_WINDOW_SECONDS (one day), so a
+// prune can never drop the window a quota is currently counting into.
+const AUTHOR_WRITES_IDLE_SECONDS = 90_000;
 const IP_STATE_IDLE_MS = 5 * 60_000;
 
 // How often to check for old events to prune (retention policy).
@@ -196,6 +199,12 @@ function runMaintenance(): void {
   const now = Math.floor(Date.now() / 1000);
   let pruned = 0;
   let reclaimed = 0;
+
+  try {
+    pruneAuthorWrites(now - AUTHOR_WRITES_IDLE_SECONDS);
+  } catch (err) {
+    error('[!] author quota prune error:', err);
+  }
 
   const finish = (): void => {
     // Fold the WAL (including the pages just freed) back into the file.
@@ -422,6 +431,22 @@ function handleEvent(client: Client, data: unknown[]): void {
   if (!verifySignature(event)) {
     send(client.ws, ['OK', event.id, false, 'invalid: signature verification failed']);
     penalize(client, 'invalid events', STRIKE.invalidEvent);
+    return;
+  }
+
+  // One author may publish only so many events per window, counted across every
+  // connection, address and relay process: spreading a flood over many IPs does
+  // not multiply the allowance. Kind-5 deletions are exempt so an author can
+  // always retract events.
+  if (
+    event.kind !== DELETION_KIND &&
+    !tryAcquireAuthorWrite(
+      event.pubkey,
+      settings.getInt('AUTHOR_EVENT_LIMIT'),
+      settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS')
+    )
+  ) {
+    send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
     return;
   }
 

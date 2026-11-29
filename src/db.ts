@@ -188,6 +188,19 @@ const MIGRATIONS: Array<() => void> = [
       CREATE INDEX IF NOT EXISTS idx_event_expirations_expires ON event_expirations(expires_at);
     `);
   },
+  // 5: per-author write quota. The counter lives in the database so every relay
+  // process sharing it enforces one allowance per key, however many
+  // connections or addresses that key uses.
+  () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS author_writes (
+        pubkey TEXT PRIMARY KEY,
+        window_start INTEGER NOT NULL,
+        count INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_author_writes_window ON author_writes(window_start);
+    `);
+  },
 ];
 
 function migrate(): void {
@@ -816,6 +829,45 @@ export function tryAcquireIpRate(ip: string, rate: number, burst: number): boole
 // have refilled to full anyway; keeps the table bounded.
 export function pruneIpState(olderThan: number): void {
   ipStatePrune.run(olderThan);
+}
+
+// ---------------------------------------------------------------------------
+// Per-author write quota
+//
+// A fixed window per author key, stored in the database so every process
+// sharing it enforces one allowance, however many connections or addresses a
+// key uses. The check and the increment are a single statement, so two
+// processes cannot both spend the same remaining allowance.
+// ---------------------------------------------------------------------------
+
+const authorWriteBump = db.prepare(`
+  INSERT INTO author_writes (pubkey, window_start, count) VALUES (?, ?, 1)
+  ON CONFLICT(pubkey) DO UPDATE SET
+    count = CASE
+      WHEN author_writes.window_start = excluded.window_start THEN author_writes.count + 1
+      ELSE 1
+    END,
+    window_start = excluded.window_start
+  RETURNING count
+`);
+
+const authorWritesPrune = db.prepare('DELETE FROM author_writes WHERE window_start < ?');
+
+export function tryAcquireAuthorWrite(
+  pubkey: string,
+  limit: number,
+  windowSeconds: number,
+  nowMs = Date.now()
+): boolean {
+  const windowStart = Math.floor(nowMs / 1000 / windowSeconds) * windowSeconds;
+  const row = authorWriteBump.get(pubkey, windowStart) as { count: number } | undefined;
+  return (row?.count ?? 0) <= limit;
+}
+
+// A window older than any configured window length can no longer affect a
+// quota, so its row is safe to drop.
+export function pruneAuthorWrites(olderThan: number): void {
+  authorWritesPrune.run(olderThan);
 }
 
 // ---------------------------------------------------------------------------
