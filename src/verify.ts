@@ -31,6 +31,18 @@ export function verifySignature(event: NostrEvent): boolean {
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 
+// NIP-40: the first "expiration" tag carries a unix timestamp. A malformed
+// value is ignored, as the NIP allows, so a bad tag cannot make an event
+// un-storable.
+export function expirationOf(tags: string[][]): number | null {
+  for (const tag of tags) {
+    if (tag[0] !== 'expiration' || tag.length < 2) continue;
+    const value = Number(tag[1]);
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  }
+  return null;
+}
+
 export function validateEvent(event: unknown): event is NostrEvent {
   if (typeof event !== 'object' || event === null) return false;
   const e = event as Record<string, unknown>;

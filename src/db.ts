@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { NostrEvent, Filter } from './types';
 import { isTagFilterKey } from './filter';
+import { expirationOf } from './verify';
 import { error } from './log';
 
 export const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'relay.db');
@@ -173,6 +174,20 @@ const MIGRATIONS: Array<() => void> = [
       );
     `);
   },
+  // 4: NIP-40 expiration timestamps. Expired events must not be served and are
+  // pruned independently of the age-based retention window. A side table keeps
+  // the REQ scan from touching event bodies; existing events are backfilled in
+  // the background.
+  () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS event_expirations (
+        event_id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL,
+        FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_event_expirations_expires ON event_expirations(expires_at);
+    `);
+  },
 ];
 
 function migrate(): void {
@@ -211,6 +226,30 @@ const insertEventSize = db.prepare(`
   INSERT OR REPLACE INTO event_sizes (event_id, bytes) VALUES (?, ?)
 `);
 
+const insertEventExpiration = db.prepare(`
+  INSERT OR REPLACE INTO event_expirations (event_id, expires_at) VALUES (?, ?)
+`);
+
+// Events stored before NIP-40 support may already carry an expiration tag.
+// They are recorded in rowid batches so the query filter and the prune see
+// them. Reading the tags column does not pull the content column that follows
+// it, so this scan stays cheap.
+const backfillExpirationScan = db.prepare(
+  'SELECT rowid AS rid, id, tags FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?'
+);
+
+export function backfillEventExpirations(afterRowid: number, batchSize = 200): { processed: number; lastRowid: number } {
+  const rows = backfillExpirationScan.all(afterRowid, batchSize) as Array<{ rid: number; id: string; tags: string }>;
+  const record = db.transaction(() => {
+    for (const row of rows) {
+      const expiresAt = expirationOf(JSON.parse(row.tags) as string[][]);
+      if (expiresAt !== null) insertEventExpiration.run(row.id, expiresAt);
+    }
+  });
+  record();
+  return { processed: rows.length, lastRowid: rows.length ? rows[rows.length - 1].rid : afterRowid };
+}
+
 const insertTag = db.prepare(`
   INSERT INTO tags (event_id, name, value) VALUES (?, ?, ?)
 `);
@@ -245,6 +284,8 @@ const storeEvent = db.transaction((event: NostrEvent) => {
       event.id,
       Buffer.byteLength(event.content) + Buffer.byteLength(tags) + FRAME_OVERHEAD_BYTES
     );
+    const expiresAt = expirationOf(event.tags);
+    if (expiresAt !== null) insertEventExpiration.run(event.id, expiresAt);
     for (const tag of event.tags) {
       if (tag.length >= 2 && tag[0].length === 1) {
         insertTag.run(event.id, tag[0], tag[1]);
@@ -375,6 +416,11 @@ export function* iterateEventPages(
         conditions.push('created_at <= ?');
         whereParams.push(filter.until);
       }
+      // NIP-40: an event whose expiration has passed is not served, even in the
+      // window before maintenance deletes it. The side-table lookup is by
+      // primary key, so it does not read event bodies.
+      conditions.push('NOT EXISTS (SELECT 1 FROM event_expirations x WHERE x.event_id = e.id AND x.expires_at <= ?)');
+      whereParams.push(Math.floor(Date.now() / 1000));
 
       const tagFilters = Object.entries(filter).filter(([k]) => isTagFilterKey(k));
       const tagJoins: string[] = [];
@@ -795,6 +841,19 @@ const deleteOldEventsBatch = db.prepare(`
 
 export function pruneOldEventsBatch(cutoff: number, limit: number): number {
   return deleteOldEventsBatch.run(cutoff, limit).changes;
+}
+
+// Deletes at most `limit` events whose NIP-40 expiration has passed and
+// returns how many went. Expiration applies regardless of RETENTION_DAYS; the
+// cascade removes each event's size, expiration and tags rows.
+const deleteExpiredEventsBatch = db.prepare(`
+  DELETE FROM events WHERE id IN (
+    SELECT event_id FROM event_expirations WHERE expires_at <= ? LIMIT ?
+  )
+`);
+
+export function pruneExpiredEventsBatch(now: number, limit: number): number {
+  return deleteExpiredEventsBatch.run(now, limit).changes;
 }
 
 // ---------------------------------------------------------------------------

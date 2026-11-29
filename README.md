@@ -407,6 +407,7 @@ Notes:
 | [01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol flow (EVENT, REQ, CLOSE, NOTICE, EOSE, OK) |
 | [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5), scoped to the deleting author |
 | [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay information document (`Accept: application/nostr+json`) |
+| [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration timestamp: expired events are rejected at ingestion, never served, and removed by maintenance |
 
 ## LocaPeer event kinds
 

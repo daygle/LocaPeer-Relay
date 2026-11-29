@@ -3,8 +3,8 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
-import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
 import { strike, isBanned, STRIKE } from './bans';
@@ -87,6 +87,11 @@ let sizeBackfillRunning = false;
 export const PROCESS_ID = randomUUID();
 const PROCESS_STATS_INTERVAL_MS = 1000;
 
+// Events stored before NIP-40 support are scanned in rowid batches to record
+// their expiration timestamps.
+const EXPIRATION_BACKFILL_BATCH = 200;
+let expirationBackfillRunning = false;
+
 function runSizeBackfill(): void {
   if (sizeBackfillRunning) return;
   sizeBackfillRunning = true;
@@ -104,6 +109,33 @@ function runSizeBackfill(): void {
       error('[!] event size backfill error:', err);
     }
     sizeBackfillRunning = false;
+  };
+  setImmediate(step);
+}
+
+function runExpirationBackfill(): void {
+  if (expirationBackfillRunning) return;
+  expirationBackfillRunning = true;
+  let cursor = 0;
+  let total = 0;
+  const step = (): void => {
+    try {
+      const result = backfillEventExpirations(cursor, EXPIRATION_BACKFILL_BATCH);
+      cursor = result.lastRowid;
+      total += result.processed;
+      if (result.processed === EXPIRATION_BACKFILL_BATCH) {
+        setImmediate(step);
+        return;
+      }
+      if (total > 0) log(`[migrate] recorded expirations for ${total} existing events`);
+    } catch (err) {
+      error('[!] event expiration backfill error:', err);
+    }
+    expirationBackfillRunning = false;
+    // Now that every stored expiration is known, prune the expired ones and
+    // reclaim the pages they held before the relay settles into its hourly
+    // maintenance.
+    runMaintenance();
   };
   setImmediate(step);
 }
@@ -139,14 +171,35 @@ function runRetention(days: number): void {
   step();
 }
 
-// Checkpoint the WAL and reclaim free pages left by deletes. Runs after a
-// retention prune and hourly; each batch is one short statement, so the relay
-// keeps serving traffic between batches.
+// Delete expired events, checkpoint the WAL and reclaim free pages. Runs after
+// a retention prune, after the expiration backfill and hourly; each batch is
+// one short statement, so the relay keeps serving traffic between batches.
 function runMaintenance(): void {
   if (maintenanceRunning) return;
   maintenanceRunning = true;
+  const now = Math.floor(Date.now() / 1000);
+  let pruned = 0;
   let reclaimed = 0;
-  const step = (): void => {
+
+  const finish = (): void => {
+    // Fold the WAL (including the pages just freed) back into the file.
+    try {
+      checkpointWal();
+    } catch (err) {
+      error('[!] wal checkpoint error:', err);
+    }
+    if (pruned > 0) {
+      log(`[maintenance] pruned ${pruned} expired events`);
+      relayEvents.emit('stats');
+    }
+    if (reclaimed > 0) {
+      log(`[maintenance] reclaimed ${reclaimed} free pages`);
+      relayEvents.emit('stats');
+    }
+    maintenanceRunning = false;
+  };
+
+  const reclaimStep = (): void => {
     let more = false;
     try {
       const result = reclaimFreePages(VACUUM_PAGES_PER_BATCH);
@@ -158,22 +211,27 @@ function runMaintenance(): void {
       error('[!] database maintenance error:', err);
     }
     if (more) {
-      setImmediate(step);
+      setImmediate(reclaimStep);
       return;
     }
-    // Fold the WAL (including the pages just freed) back into the file.
-    try {
-      checkpointWal();
-    } catch (err) {
-      error('[!] wal checkpoint error:', err);
-    }
-    if (reclaimed > 0) {
-      log(`[maintenance] reclaimed ${reclaimed} free pages`);
-      relayEvents.emit('stats');
-    }
-    maintenanceRunning = false;
+    finish();
   };
-  setImmediate(step);
+
+  const pruneStep = (): void => {
+    try {
+      const deleted = pruneExpiredEventsBatch(now, RETENTION_BATCH_SIZE);
+      pruned += deleted;
+      if (deleted === RETENTION_BATCH_SIZE) {
+        setImmediate(pruneStep);
+        return;
+      }
+    } catch (err) {
+      error('[!] expired event prune error:', err);
+    }
+    reclaimStep();
+  };
+
+  setImmediate(pruneStep);
 }
 
 interface Client {
@@ -348,6 +406,14 @@ function handleEvent(client: Client, data: unknown[]): void {
   if (!verifySignature(event)) {
     send(client.ws, ['OK', event.id, false, 'invalid: signature verification failed']);
     penalize(client, 'invalid events', STRIKE.invalidEvent);
+    return;
+  }
+
+  // NIP-40: an event whose expiration has passed must not be stored. Checked
+  // after the signature so only authentic events are judged.
+  const expiresAt = expirationOf(event.tags);
+  if (expiresAt !== null && expiresAt <= Math.floor(Date.now() / 1000)) {
+    send(client.ws, ['OK', event.id, false, 'invalid: event has expired']);
     return;
   }
 
@@ -632,7 +698,7 @@ function buildNip11(): object {
     name: settings.getString('RELAY_NAME') || 'LocaPeer Relay',
     description: settings.getString('RELAY_DESCRIPTION') || 'A self-hosted Nostr relay.',
     contact: settings.getString('RELAY_CONTACT') || undefined,
-    supported_nips: [1, 9, 11],
+    supported_nips: [1, 9, 11, 40],
     software: 'locapeer-relay',
     version: require('../package.json').version || 'unknown',
     limitation: {
@@ -653,6 +719,8 @@ export function createRelay(port: number): http.Server {
   // Finish upgrading a database written by an older release: rows get their
   // stored size in the background so REQ pages can be sized without reading them.
   runSizeBackfill();
+  // Record NIP-40 expirations for existing rows, then prune the expired ones.
+  runExpirationBackfill();
 
   // Publish this process's buffer totals so every process sharing the database
   // can report the fleet's gauges, not just its own.
