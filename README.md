@@ -179,6 +179,8 @@ The admin server exposes a Prometheus-compatible metrics endpoint at
 - `relay_connections_seen_max` - peak connections since startup
 - `relay_events_total` - total events stored in the database
 - `relay_bans_active` - IP addresses currently banned
+- `relay_ws_send_buffer_bytes` - bytes queued in WebSocket send buffers; a
+  sustained value near the high-water mark means a client is not reading
 - `relay_db_size_bytes` - database file size
 - `relay_uptime_seconds` - relay uptime
 

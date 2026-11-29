@@ -91,7 +91,8 @@ const insertTag = db.prepare(`
   INSERT INTO tags (event_id, name, value) VALUES (?, ?, ?)
 `);
 
-// Cache prepared statements so repeated REQ shapes don't recompile SQL.
+// Cache prepared statements so repeated REQ shapes don't recompile SQL. Safe
+// with the paged reader below because `.all()` never leaves a cursor open.
 // The explicit instantiation keeps the statement type concrete so `.all(...)`
 // accepts spread arguments.
 type Prepared = ReturnType<typeof db.prepare<unknown[], unknown>>;
@@ -150,68 +151,95 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
   return { sql: `(${conds.join(' OR ')})`, params };
 }
 
-export function getEvents(filters: Filter[]): NostrEvent[] {
-  const results = new Map<string, NostrEvent>();
+// Events per page when streaming a REQ result set. LocaPeer stores images and
+// files inline (~310 KB per kind-1040 event), so the 1000-event catch-up cap is
+// ~300 MB of bodies: fetching it a page at a time keeps the relay's memory
+// bounded while the client drains, instead of building the whole array (and
+// then the whole socket queue) up front.
+//
+// Each page is fetched with `.all()` and its statement closed before the page is
+// streamed, because better-sqlite3 rejects writes while a cursor is open on the
+// same connection -- and the relay must keep accepting EVENTs, REQs and CLOSEs
+// on other connections while this one is still streaming.
+const REQ_PAGE_SIZE = 50;
+
+// Stream a REQ result set page by page, newest first. Each filter keeps its own
+// `limit`, and the global MAX_QUERY_LIMIT cap still applies across the union.
+// Pages are read with a (created_at, id) keyset cursor so events sharing a
+// timestamp are neither skipped nor repeated between pages.
+export function* iterateEvents(filters: Filter[]): Generator<NostrEvent> {
+  const seen = new Set<string>();
 
   for (const filter of filters) {
     const limit = Math.min(filter.limit ?? MAX_QUERY_LIMIT, MAX_QUERY_LIMIT);
-    const conditions: string[] = [];
-    // Params for the JOIN clauses and the WHERE clause are collected
-    // separately because JOINs appear before WHERE in the SQL text, and
-    // positional placeholders are bound in that textual order.
-    const joinParams: (string | number)[] = [];
-    const whereParams: (string | number)[] = [];
+    let fetched = 0;
+    let cursor: { createdAt: number; id: string } | null = null;
 
-    const idCond = buildPrefixCondition('id', filter.ids);
-    if (idCond) {
-      conditions.push(idCond.sql);
-      whereParams.push(...idCond.params);
-    }
-    const authorCond = buildPrefixCondition('pubkey', filter.authors);
-    if (authorCond) {
-      conditions.push(authorCond.sql);
-      whereParams.push(...authorCond.params);
-    }
-    if (filter.kinds?.length) {
-      conditions.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`);
-      whereParams.push(...filter.kinds);
-    }
-    if (filter.since != null) {
-      conditions.push('created_at >= ?');
-      whereParams.push(filter.since);
-    }
-    if (filter.until != null) {
-      conditions.push('created_at <= ?');
-      whereParams.push(filter.until);
-    }
+    while (fetched < limit && seen.size < MAX_QUERY_LIMIT) {
+      // Params for the JOIN clauses and the WHERE clause are collected
+      // separately because JOINs appear before WHERE in the SQL text, and
+      // positional placeholders are bound in that textual order.
+      const joinParams: (string | number)[] = [];
+      const whereParams: (string | number)[] = [];
+      const conditions: string[] = [];
 
-    const tagFilters = Object.entries(filter).filter(([k]) => isTagFilterKey(k));
-    const tagJoins: string[] = [];
-    tagFilters.forEach(([key, vals], i) => {
-      const tagName = key.slice(1);
-      const alias = `t${i}`;
-      const values = vals as string[];
-      tagJoins.push(
-        `JOIN tags ${alias} ON ${alias}.event_id = e.id AND ${alias}.name = ? AND ${alias}.value IN (${values.map(() => '?').join(',')})`
-      );
-      joinParams.push(tagName, ...values);
-    });
+      const idCond = buildPrefixCondition('id', filter.ids);
+      if (idCond) {
+        conditions.push(idCond.sql);
+        whereParams.push(...idCond.params);
+      }
+      const authorCond = buildPrefixCondition('pubkey', filter.authors);
+      if (authorCond) {
+        conditions.push(authorCond.sql);
+        whereParams.push(...authorCond.params);
+      }
+      if (filter.kinds?.length) {
+        conditions.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`);
+        whereParams.push(...filter.kinds);
+      }
+      if (filter.since != null) {
+        conditions.push('created_at >= ?');
+        whereParams.push(filter.since);
+      }
+      if (filter.until != null) {
+        conditions.push('created_at <= ?');
+        whereParams.push(filter.until);
+      }
 
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const sql = `SELECT e.* FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC LIMIT ?`;
-    const params = [...joinParams, ...whereParams, limit];
+      const tagFilters = Object.entries(filter).filter(([k]) => isTagFilterKey(k));
+      const tagJoins: string[] = [];
+      tagFilters.forEach(([key, vals], i) => {
+        const tagName = key.slice(1);
+        const alias = `t${i}`;
+        const values = vals as string[];
+        tagJoins.push(
+          `JOIN tags ${alias} ON ${alias}.event_id = e.id AND ${alias}.name = ? AND ${alias}.value IN (${values.map(() => '?').join(',')})`
+        );
+        joinParams.push(tagName, ...values);
+      });
 
-    const rows = prepare(sql).all(...params) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
-    for (const row of rows) {
-      if (!results.has(row.id)) {
-        results.set(row.id, { ...row, tags: JSON.parse(row.tags) });
+      if (cursor) {
+        conditions.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        whereParams.push(cursor.createdAt, cursor.createdAt, cursor.id);
+      }
+
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+      const sql = `SELECT e.* FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
+      const pageSize = Math.min(REQ_PAGE_SIZE, limit - fetched);
+      const params = [...joinParams, ...whereParams, pageSize];
+
+      const rows = prepare(sql).all(...params) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
+      if (!rows.length) break;
+      for (const row of rows) {
+        fetched += 1;
+        cursor = { createdAt: row.created_at, id: row.id };
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        yield { ...row, tags: JSON.parse(row.tags) };
+        if (seen.size >= MAX_QUERY_LIMIT) return;
       }
     }
   }
-
-  return [...results.values()]
-    .sort((a, b) => b.created_at - a.created_at)
-    .slice(0, MAX_QUERY_LIMIT);
 }
 
 // ---------------------------------------------------------------------------

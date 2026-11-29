@@ -4,7 +4,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
-import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, relayEvents } from './relay';
+import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, getBufferedSendBytes, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, verifyAdmin } from './auth';
 import { log, error } from './log';
 
@@ -236,6 +236,7 @@ function getStats(): Record<string, unknown> {
     uptimeSeconds: Math.floor((Date.now() - STARTED_AT) / 1000),
     tunnel: getTunnelStatus(),
     bansActive: countActiveBans(),
+    sendBufferBytes: getBufferedSendBytes(),
   };
 }
 
@@ -336,6 +337,10 @@ export function startAdminServer(): http.Server {
           '# HELP relay_bans_active IP addresses currently banned.',
           '# TYPE relay_bans_active gauge',
           `relay_bans_active ${stats.bansActive}`,
+          '',
+          '# HELP relay_ws_send_buffer_bytes Bytes queued in WebSocket send buffers; a sustained value near the high-water mark means a client is not reading.',
+          '# TYPE relay_ws_send_buffer_bytes gauge',
+          `relay_ws_send_buffer_bytes ${stats.sendBufferBytes}`,
           '',
           '# HELP relay_uptime_seconds Relay uptime in seconds.',
           '# TYPE relay_uptime_seconds gauge',

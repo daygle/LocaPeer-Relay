@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes } from 'crypto';
-import { saveEvent, getEvents, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEvents, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -21,6 +21,21 @@ const WS_MAX_PAYLOAD = 1024 * 1024;
 // long queue must be throttled (its events are retried on "rate-limited:" OKs)
 // rather than disconnected and eventually auto-banned as a flooder.
 const RATE_LIMIT_MAX_VIOLATIONS = 10;
+
+// Outbound flow control for REQ result sets. A LocaPeer catch-up can ask for
+// 1000 events whose bodies are ~310 KB each (inline images and files), so the
+// result set is ~300 MB. Without a guard, a client that stops reading makes ws
+// queue every frame in the relay's heap. Stop writing once this much is queued
+// in the send buffer and resume when it drains.
+const SEND_HIGH_WATER_BYTES = 1024 * 1024;
+const SEND_LOW_WATER_BYTES = 256 * 1024;
+const SEND_DRAIN_POLL_MS = 25;
+// A client that has read nothing for this long while a stream is paused is
+// gone (or wedged); dropping it frees the subscription and its pending rows.
+const SEND_DRAIN_TIMEOUT_MS = 30_000;
+// Last-resort cap for frames outside a REQ stream (broadcast, notices): a
+// connection queued past this is a dead reader, not a slow one.
+const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
 // periodically. Expired rows (crashed processes) are purged on the next
@@ -111,9 +126,16 @@ function dropIp(ip: string): void {
 }
 
 function send(ws: WebSocket, msg: unknown[]): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(msg));
+  if (ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > SEND_BUFFER_HARD_LIMIT_BYTES) {
+    try {
+      ws.terminate();
+    } catch {
+      // best-effort
+    }
+    return;
   }
+  ws.send(JSON.stringify(msg));
 }
 
 // NIP-01 allows ids and authors to be full 64-char hex values or prefixes.
@@ -243,6 +265,77 @@ function handleEvent(client: Client, data: unknown[]): void {
   }
 }
 
+// Resolve once the client's send buffer has drained below the low-water mark,
+// or false when the socket is gone or the client has stopped reading entirely.
+function waitForSendBuffer(ws: WebSocket): Promise<boolean> {
+  if (ws.bufferedAmount <= SEND_LOW_WATER_BYTES) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const deadline = Date.now() + SEND_DRAIN_TIMEOUT_MS;
+    const check = (): void => {
+      if (ws.readyState !== WebSocket.OPEN) return resolve(false);
+      if (ws.bufferedAmount <= SEND_LOW_WATER_BYTES) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(check, SEND_DRAIN_POLL_MS);
+    };
+    setTimeout(check, SEND_DRAIN_POLL_MS);
+  });
+}
+
+// Send one frame and resolve when ws has flushed it to the socket, so the
+// caller can apply backpressure between frames instead of queueing them all.
+function sendAndFlush(ws: WebSocket, msg: unknown[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (ws.readyState !== WebSocket.OPEN) return resolve(false);
+    try {
+      ws.send(JSON.stringify(msg), (err) => resolve(!err));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+// Stream a stored result set to one subscription, pausing whenever the client
+// stops draining its socket. Stops early when the subscription is closed or
+// replaced, or when the client is too slow to keep at all.
+async function streamStoredEvents(
+  client: Client,
+  sub: Subscription,
+  events: Generator<NostrEvent>
+): Promise<void> {
+  try {
+    for (;;) {
+      // CLOSE, or a new REQ reusing the id, ends this stream.
+      if (client.subs.get(sub.id) !== sub) return;
+      if (
+        client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
+        !(await waitForSendBuffer(client.ws))
+      ) {
+        log(`[!] ${client.ip} slow consumer on "${sub.id}", dropping connection`);
+        try {
+          client.ws.terminate();
+        } catch {
+          // best-effort
+        }
+        return;
+      }
+      const next = events.next();
+      if (next.done) break;
+      if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, next.value]))) return;
+    }
+    send(client.ws, ['EOSE', sub.id]);
+  } catch (err) {
+    error(`[!] ${client.ip} stream error:`, err);
+    send(client.ws, ['NOTICE', 'error: internal error']);
+  } finally {
+    // Stop the generator early so an abandoned stream reads no more rows.
+    try {
+      events.return(undefined);
+    } catch {
+      // best-effort
+    }
+  }
+}
+
 function handleReq(client: Client, data: unknown[]): void {
   const subId = data[1];
   if (typeof subId !== 'string' || subId.length > 64) {
@@ -278,11 +371,10 @@ function handleReq(client: Client, data: unknown[]): void {
   const sub: Subscription = { id: subId, filters };
   client.subs.set(subId, sub);
 
-  const stored = getEvents(filters);
-  for (const event of stored) {
-    send(client.ws, ['EVENT', subId, event]);
-  }
-  send(client.ws, ['EOSE', subId]);
+  // Streamed, not awaited: events are read and written a page at a time as the
+  // client drains, so the process stays responsive to CLOSE, to EVENTs on other
+  // connections, and to the admin panel while a large result set is delivered.
+  void streamStoredEvents(client, sub, iterateEvents(filters));
 }
 
 function handleClose(client: Client, data: unknown[]): void {
@@ -628,6 +720,14 @@ export function getActiveConnections(): number {
 
 export function getMaxConnectionsSeen(): number {
   return maxConnectionsSeen;
+}
+
+// Bytes currently queued in ws send buffers across all connections. Exposed
+// through /metrics to make backpressure visible in production.
+export function getBufferedSendBytes(): number {
+  let total = 0;
+  for (const client of clients) total += client.ws.bufferedAmount;
+  return total;
 }
 
 export function getConnectionsPerIp(): Record<string, number> {

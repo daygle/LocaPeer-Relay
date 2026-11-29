@@ -1103,6 +1103,90 @@ test('admin API: a burst of stored events is coalesced into stats frames with th
   client.ws.close();
 });
 
+test('a paused client cannot make the relay buffer a large REQ result set', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+  });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  async function sendBufferBytes() {
+    const res = await fetch(`http://127.0.0.1:${adminPort}/metrics`);
+    const match = /^relay_ws_send_buffer_bytes (\d+)$/m.exec(await res.text());
+    assert.ok(match, 'expected the send-buffer metric on /metrics');
+    return parseInt(match[1], 10);
+  }
+
+  // LocaPeer stores images and files inline, so a catch-up result set is large:
+  // 160 events of ~64 KB each (~10 MB) stands in for a few hundred DMs.
+  const publisher = await connect();
+  const body = 'x'.repeat(64 * 1024);
+  const events = Array.from({ length: 160 }, (_, i) =>
+    makeEvent({ kind: 1040, content: `${i}:${body}` })
+  );
+  for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  const stored = await waitFor(
+    () => events.every((e) => publisher.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
+    20000
+  );
+  assert.equal(stored, true, 'expected every event to be stored');
+
+  // Ask for all of them, then stop reading: without backpressure the relay
+  // queues the whole result set in its own heap.
+  const slow = await connect();
+  const socket = slow.ws._socket;
+  assert.ok(socket, 'expected the underlying TCP socket');
+  socket.pause();
+  slow.ws.send(JSON.stringify(['REQ', 'slow', { kinds: [1040], limit: 1000 }]));
+
+  let peak = 0;
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    peak = Math.max(peak, await sendBufferBytes());
+    await wait(50);
+  }
+  const queued = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0);
+  assert.ok(peak > 0, 'expected the relay to report queued bytes for a paused client');
+  assert.ok(
+    peak < queued / 4,
+    `expected backpressure to hold the send buffer far below the ${queued}-byte result set, saw ${peak}`
+  );
+
+  // A write while the stream's cursor is paused must not break either side.
+  const lateEvent = makeEvent({ content: 'written mid-stream' });
+  publisher.ws.send(JSON.stringify(['EVENT', lateEvent]));
+  const lateStored = await waitFor(
+    () => publisher.messages.some((m) => m[0] === 'OK' && m[1] === lateEvent.id && m[2] === true),
+    5000
+  );
+  assert.equal(lateStored, true, 'a write during a paused stream failed');
+
+  // The paused stream must not block other clients.
+  const other = await connect();
+  other.ws.send(JSON.stringify(['REQ', 'other', { limit: 1 }]));
+  const answered = await waitFor(
+    () => other.messages.some((m) => m[0] === 'EOSE' && m[1] === 'other'),
+    3000
+  );
+  assert.equal(answered, true, 'a paused stream blocked another client');
+  other.ws.close();
+
+  // Resuming delivers the whole result set: backpressure must not drop events.
+  socket.resume();
+  const complete = await waitFor(
+    () =>
+      slow.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'slow').length === events.length &&
+      slow.messages.some((m) => m[0] === 'EOSE' && m[1] === 'slow'),
+    20000
+  );
+  assert.equal(complete, true, 'expected the paused stream to finish after resuming');
+  slow.ws.close();
+  publisher.ws.close();
+});
+
 test('admin API: serves the panel with a strict CSP and no-store caching', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
