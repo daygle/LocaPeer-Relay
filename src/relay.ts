@@ -2,8 +2,8 @@ import { EventEmitter } from 'events';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
-import { randomBytes } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, checkpointWal, reclaimFreePages, LeaseAcquireResult } from './db';
+import { randomBytes, randomUUID } from 'crypto';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -81,6 +81,11 @@ let maintenanceRunning = false;
 // backlog is converted.
 const SIZE_BACKFILL_BATCH = 500;
 let sizeBackfillRunning = false;
+
+// Identifies this process in the shared stats table and how often it publishes
+// its live buffer totals for the admin panel and /metrics.
+export const PROCESS_ID = randomUUID();
+const PROCESS_STATS_INTERVAL_MS = 1000;
 
 function runSizeBackfill(): void {
   if (sizeBackfillRunning) return;
@@ -649,6 +654,24 @@ export function createRelay(port: number): http.Server {
   // stored size in the background so REQ pages can be sized without reading them.
   runSizeBackfill();
 
+  // Publish this process's buffer totals so every process sharing the database
+  // can report the fleet's gauges, not just its own.
+  try {
+    initProcessStats(PROCESS_ID);
+  } catch (err) {
+    error('[!] process stats init error:', err);
+  }
+  const publishProcessStats = (): void => {
+    try {
+      recordProcessStats(PROCESS_ID, getBufferedSendBytes(), getRetainedReqBytes());
+    } catch (err) {
+      error('[!] process stats error:', err);
+    }
+  };
+  publishProcessStats();
+  const processStatsTimer = setInterval(publishProcessStats, PROCESS_STATS_INTERVAL_MS);
+  processStatsTimer.unref();
+
   // Create an HTTP server so we can handle NIP-11 requests before the
   // WebSocket upgrade. ws attaches to the 'upgrade' event.
   const httpServer = http.createServer();
@@ -867,11 +890,9 @@ export function terminateAllConnections(): void {
   }
 }
 
-// Live stats for the admin panel.
-export function getActiveConnections(): number {
-  return clients.size;
-}
-
+// Live stats for the admin panel. Connections and their per-IP split are
+// served from the shared lease table (see db.ts); the peak below is this
+// process's own, combined with the shared peak by the admin server.
 export function getMaxConnectionsSeen(): number {
   return maxConnectionsSeen;
 }
@@ -892,10 +913,3 @@ export function getBufferedSendBytes(): number {
   return total;
 }
 
-export function getConnectionsPerIp(): Record<string, number> {
-  const byIp: Record<string, number> = {};
-  for (const client of clients) {
-    byIp[client.ip] = (byIp[client.ip] ?? 0) + 1;
-  }
-  return byIp;
-}

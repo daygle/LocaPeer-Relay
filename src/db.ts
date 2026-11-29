@@ -154,6 +154,25 @@ const MIGRATIONS: Array<() => void> = [
       )
     `);
   },
+  // 3: per-process live stats so the admin panel and /metrics cover every
+  // relay process sharing this database, plus shared counters such as the
+  // connection peak. A process row is a heartbeat, not a connection: rows are
+  // ignored once stale, so a crashed process drops out on its own.
+  () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS relay_processes (
+        process_id TEXT PRIMARY KEY,
+        pid INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        send_bytes INTEGER NOT NULL,
+        req_bytes INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS relay_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+  },
 ];
 
 function migrate(): void {
@@ -505,6 +524,39 @@ const connLeaseCount = db.prepare('SELECT COUNT(*) AS n FROM conn_leases WHERE e
 const connLeaseCountByIp = db.prepare('SELECT COUNT(*) AS n FROM conn_leases WHERE ip = ? AND expires_at > ?');
 const connLeaseRemove = db.prepare('DELETE FROM conn_leases WHERE token = ?');
 const connLeaseRenew = db.prepare('UPDATE conn_leases SET expires_at = ? WHERE token = ?');
+const connLeaseCountAllByIp = db.prepare(
+  'SELECT ip, COUNT(*) AS n FROM conn_leases WHERE expires_at > ? GROUP BY ip'
+);
+
+// A relay process records its live buffer totals here every second, so every
+// process sharing the database can add the others' gauges to its own. Rows
+// older than PROCESS_STATS_STALE_MS are ignored and pruned.
+export const PROCESS_STATS_STALE_MS = 10_000;
+
+const processStatsUpsert = db.prepare(`
+  INSERT INTO relay_processes (process_id, pid, updated_at, send_bytes, req_bytes)
+  VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(process_id) DO UPDATE SET
+    pid = excluded.pid,
+    updated_at = excluded.updated_at,
+    send_bytes = excluded.send_bytes,
+    req_bytes = excluded.req_bytes
+`);
+const processStatsPrune = db.prepare('DELETE FROM relay_processes WHERE updated_at < ?');
+const processStatsSum = db.prepare(`
+  SELECT COALESCE(SUM(send_bytes), 0) AS sendBytes, COALESCE(SUM(req_bytes), 0) AS reqBytes
+  FROM relay_processes WHERE process_id != ? AND updated_at > ?
+`);
+const processStatsCountOthers = db.prepare(
+  'SELECT COUNT(*) AS n FROM relay_processes WHERE process_id != ? AND updated_at > ?'
+);
+
+const metaGet = db.prepare('SELECT value FROM relay_meta WHERE key = ?');
+const metaSet = db.prepare(`
+  INSERT INTO relay_meta (key, value) VALUES (?, ?)
+  ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`);
+const CONNECTION_PEAK_KEY = 'max_connections';
 
 const ipStateGet = db.prepare('SELECT tokens, last_refill FROM ip_state WHERE ip = ?');
 const ipStateUpsert = db.prepare(`
@@ -537,6 +589,10 @@ export function acquireConnectionLease(req: LeaseRequest): LeaseAcquireResult {
     const byIp = (connLeaseCountByIp.get(req.ip, now) as { n: number }).n;
     if (byIp >= req.maxConnectionsPerIp) return 'max-per-ip';
     connLeaseInsert.run(req.token, req.pid, req.ip, now + req.ttlMs);
+    // The peak is shared, so every process reports the same fleet-wide number
+    // rather than only its own connections.
+    const peak = getSharedMaxConnections();
+    if (total + 1 > peak) metaSet.run(CONNECTION_PEAK_KEY, String(total + 1));
     return 'ok';
   })();
 }
@@ -547,6 +603,57 @@ export function renewConnectionLease(token: string, ttlMs: number): void {
 
 export function releaseConnectionLease(token: string): void {
   connLeaseRemove.run(token);
+}
+
+// Live connections across every process sharing the database, from the same
+// lease rows that enforce the global cap.
+export function countLiveConnections(): number {
+  return (connLeaseCount.get(Date.now()) as { n: number }).n;
+}
+
+export function countLiveConnectionsByIp(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const row of connLeaseCountAllByIp.all(Date.now()) as Array<{ ip: string; n: number }>) {
+    out[row.ip] = row.n;
+  }
+  return out;
+}
+
+export function getSharedMaxConnections(): number {
+  const row = metaGet.get(CONNECTION_PEAK_KEY) as { value: string } | undefined;
+  if (!row) return 0;
+  const peak = parseInt(row.value, 10);
+  return Number.isFinite(peak) && peak > 0 ? peak : 0;
+}
+
+// Prepare this process's row and start a fresh peak if no other process is
+// publishing. Joining running peers keeps their peak instead of resetting it.
+export function initProcessStats(processId: string): void {
+  const now = Date.now();
+  db.transaction(() => {
+    processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
+    const others = (processStatsCountOthers.get(processId, now - PROCESS_STATS_STALE_MS) as { n: number }).n;
+    if (others === 0) metaSet.run(CONNECTION_PEAK_KEY, '0');
+    processStatsUpsert.run(processId, process.pid, now, 0, 0);
+  })();
+}
+
+export function recordProcessStats(processId: string, sendBytes: number, reqBytes: number): void {
+  const now = Date.now();
+  db.transaction(() => {
+    processStatsUpsert.run(processId, process.pid, now, sendBytes, reqBytes);
+    processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
+  })();
+}
+
+// Buffer totals published by the other relay processes sharing the database.
+// The caller adds its own live values, so its own gauges stay instant.
+export function getOtherProcessStats(processId: string): { sendBytes: number; reqBytes: number } {
+  const row = processStatsSum.get(processId, Date.now() - PROCESS_STATS_STALE_MS) as {
+    sendBytes: number;
+    reqBytes: number;
+  };
+  return { sendBytes: row.sendBytes, reqBytes: row.reqBytes };
 }
 
 // Cross-process per-IP token bucket for connection attempts. The bucket state

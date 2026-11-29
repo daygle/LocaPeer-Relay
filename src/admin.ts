@@ -3,8 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
-import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
-import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, getBufferedSendBytes, getRetainedReqBytes, relayEvents } from './relay';
+import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
+import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, verifyAdmin } from './auth';
 import { log, error } from './log';
 
@@ -226,12 +226,16 @@ function safeEqual(a: string, b: string): boolean {
 
 function getStats(): Record<string, unknown> {
   const dbSpace = getDbSpaceStats();
+  // Connections come from the shared lease table, so they are already
+  // fleet-wide. Buffers are live only in each process's memory; this process's
+  // values are instant and the others' are read from their latest heartbeat.
+  const otherProcesses = getOtherProcessStats(PROCESS_ID);
   return {
     version: getVersion(),
     startedAt: STARTED_AT,
-    connections: getActiveConnections(),
-    maxConnectionsSeen: getMaxConnectionsSeen(),
-    connectionsPerIp: getConnectionsPerIp(),
+    connections: countLiveConnections(),
+    maxConnectionsSeen: Math.max(getMaxConnectionsSeen(), getSharedMaxConnections()),
+    connectionsPerIp: countLiveConnectionsByIp(),
     events: countEvents(),
     dbSizeBytes: getDbSizeBytes(),
     dbFreePages: dbSpace.freePages,
@@ -240,8 +244,8 @@ function getStats(): Record<string, unknown> {
     uptimeSeconds: Math.floor((Date.now() - STARTED_AT) / 1000),
     tunnel: getTunnelStatus(),
     bansActive: countActiveBans(),
-    sendBufferBytes: getBufferedSendBytes(),
-    reqRetainedBytes: getRetainedReqBytes(),
+    sendBufferBytes: getBufferedSendBytes() + otherProcesses.sendBytes,
+    reqRetainedBytes: getRetainedReqBytes() + otherProcesses.reqBytes,
   };
 }
 
@@ -312,7 +316,7 @@ export function startAdminServer(): http.Server {
         sendJson(res, 200, {
           ok: true,
           version: getVersion(),
-          connections: getActiveConnections(),
+          connections: countLiveConnections(),
           events: countEvents(),
           tunnel: getTunnelStatus(),
         });

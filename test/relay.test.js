@@ -35,10 +35,20 @@ function makeEvent({ content = 'hello world', tags = [], kind = 1, priv, created
 async function killRelay(relay) {
   if (relay.child.exitCode === null) {
     relay.child.kill();
-    await new Promise((resolve) => {
-      relay.child.once('exit', resolve);
-      setTimeout(resolve, 2000); // safety timeout
+    const exited = await new Promise((resolve) => {
+      relay.child.once('exit', () => resolve(true));
+      setTimeout(() => resolve(false), 2000); // safety timeout
     });
+    if (!exited && relay.child.exitCode === null) {
+      // A stream paused behind a non-reading client holds a drain timer that
+      // can delay the graceful exit past the timeout. Left alone, the process
+      // keeps the port and database open and poisons the next test.
+      relay.child.kill('SIGKILL');
+      await new Promise((resolve) => {
+        relay.child.once('exit', resolve);
+        setTimeout(resolve, 2000);
+      });
+    }
   }
   if (relay.keepDbFiles) return; // caller wants the database to survive
   for (const file of [
@@ -1896,4 +1906,92 @@ test('incremental maintenance reclaims pruned pages without a full vacuum', asyn
   assert.ok(result.reclaimedPages > 100, `expected batches to reclaim pages, got ${result.reclaimedPages}`);
   assert.ok(result.reclaimedBytes > 0, 'expected reclaimed bytes to be reported');
   assert.ok(result.sizeAfter < result.sizeAfterInsert, 'the file should shrink after pruning and reclamation');
+});
+
+// ---------------------------------------------------------------------------
+// Multi-process stats
+// ---------------------------------------------------------------------------
+
+test('admin stats cover connections and buffers from every relay process', { timeout: 90000 }, async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `shared-stats-${process.pid}-${Date.now()}.db`);
+  const adminA = nextAdminPort();
+  const adminB = nextAdminPort();
+  const shared = { RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000' };
+  const relayA = await startRelay({ ...shared, ADMIN_PORT: String(adminA) }, { port: 7904, dbPath });
+  const relayB = await startRelay({ ...shared, ADMIN_PORT: String(adminB) }, { port: 7905, dbPath });
+  t.after(async () => {
+    await relayA.kill();
+    await relayB.kill();
+  });
+
+  async function metric(adminPort, name) {
+    const text = await (await fetch(`http://127.0.0.1:${adminPort}/metrics`)).text();
+    const match = new RegExp(`^${name} (\\d+)$`, 'm').exec(text);
+    assert.ok(match, `expected ${name} on relay ${adminPort}'s /metrics`);
+    return parseInt(match[1], 10);
+  }
+  async function waitForMetric(adminPort, name, predicate, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    let value = 0;
+    while (Date.now() < deadline) {
+      value = await metric(adminPort, name);
+      if (predicate(value)) return value;
+      await wait(100);
+    }
+    return value;
+  }
+
+  // A connection to relay B must count in relay A's panel, and the peak is
+  // shared rather than each process reporting only its own.
+  const clientA = await connect(7904);
+  const clientB = await connect(7905);
+  assert.equal(
+    await waitForMetric(adminA, 'relay_connections', (v) => v === 2), 2,
+    "relay A should count relay B's connection"
+  );
+  assert.equal(
+    await waitForMetric(adminB, 'relay_connections', (v) => v === 2), 2,
+    "relay B should count relay A's connection"
+  );
+  assert.equal(
+    await waitForMetric(adminA, 'relay_connections_seen_max', (v) => v >= 2), 2,
+    'the connection peak should be shared between processes'
+  );
+
+  // Closing it must drop the fleet count as seen from the other process.
+  clientB.ws.close();
+  assert.equal(
+    await waitForMetric(adminA, 'relay_connections', (v) => v === 1), 1,
+    "relay A should see relay B's connection close"
+  );
+
+  // Queue a large result set on relay B behind a client that stops reading.
+  const body = 'x'.repeat(64 * 1024);
+  const events = Array.from({ length: 160 }, (_, i) =>
+    makeEvent({ kind: 1040, content: `${i}:${body}` })
+  );
+  for (const e of events) clientA.ws.send(JSON.stringify(['EVENT', e]));
+  const stored = await waitFor(
+    () => events.every((e) => clientA.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
+    30000
+  );
+  assert.equal(stored, true, 'expected every event to be stored');
+
+  const slow = await connect(7905);
+  assert.ok(slow.ws._socket, 'expected the underlying TCP socket');
+  slow.ws._socket.pause();
+  slow.ws.send(JSON.stringify(['REQ', 'cross', { kinds: [1040], limit: 1000 }]));
+
+  // Relay A has no paused client and no queued events, so a non-zero value for
+  // either gauge can only come from relay B's published stats.
+  const remoteBuffered = await waitForMetric(adminA, 'relay_ws_send_buffer_bytes', (v) => v > 0);
+  assert.ok(remoteBuffered > 0, "relay A should report relay B's queued send bytes");
+  const remoteRetained = await waitForMetric(adminA, 'relay_req_retained_bytes', (v) => v > 0);
+  assert.ok(remoteRetained > 0, "relay A should report relay B's retained REQ pages");
+
+  clientA.ws.close();
+  // The peer is paused, so a close handshake would never complete and ws would
+  // keep the test process alive for its 30 s close timeout.
+  slow.ws.terminate();
 });

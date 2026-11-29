@@ -176,15 +176,18 @@ The admin server exposes a Prometheus-compatible metrics endpoint at
 `GET /metrics` (unauthenticated, LAN-only). It returns the following gauges
 and counters:
 
-- `relay_connections` - current active WebSocket connections
-- `relay_connections_seen_max` - peak connections since startup
+- `relay_connections` - active WebSocket connections across every relay
+  process sharing the database
+- `relay_connections_seen_max` - peak concurrent connections across those
+  processes
 - `relay_events_total` - total events stored in the database
 - `relay_bans_active` - IP addresses currently banned
-- `relay_ws_send_buffer_bytes` - bytes queued in WebSocket send buffers; a
-  sustained value near the high-water mark means a client is not reading
+- `relay_ws_send_buffer_bytes` - bytes queued in WebSocket send buffers,
+  summed across every relay process; a sustained value near the high-water
+  mark means a client is not reading
 - `relay_req_retained_bytes` - bytes of stored events held in
-  fetched-but-unsent REQ pages; bounded per connection and split between its
-  paused subscriptions
+  fetched-but-unsent REQ pages, summed across every relay process; bounded per
+  connection and split between its paused subscriptions
 - `relay_db_size_bytes` - database file size
 - `relay_db_free_pages` - free pages in the database file that maintenance can
   return to the filesystem
@@ -192,6 +195,11 @@ and counters:
 - `relay_db_reclaimed_bytes_total` - bytes returned to the filesystem by
   maintenance since startup
 - `relay_uptime_seconds` - relay uptime
+
+Connections and their per-IP split are read from the shared lease table. Each
+relay process also publishes its send-buffer and retained-page totals once a
+second, so a panel served by one process shows the whole fleet; those two
+gauges can lag by up to a second for connections held by another process.
 
 Example Prometheus scrape config:
 
