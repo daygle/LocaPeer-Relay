@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Self-hostable Nostr relay for LocaPeer",
   "main": "dist/index.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
