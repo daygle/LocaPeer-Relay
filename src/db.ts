@@ -151,23 +151,30 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
   return { sql: `(${conds.join(' OR ')})`, params };
 }
 
-// Events per page when streaming a REQ result set. LocaPeer stores images and
-// files inline (~310 KB per kind-1040 event), so the 1000-event catch-up cap is
-// ~300 MB of bodies: fetching it a page at a time keeps the relay's memory
-// bounded while the client drains, instead of building the whole array (and
-// then the whole socket queue) up front.
+// Upper bound on events per page when streaming a REQ result set. LocaPeer
+// stores images and files inline (~310 KB per kind-1040 event), so the
+// 1000-event catch-up cap is ~300 MB of bodies: fetching it a page at a time
+// keeps the relay's memory bounded while the client drains, instead of building
+// the whole array (and then the whole socket queue) up front. The caller picks
+// the actual size per page (see `pageSize` below), because a connection with
+// several paused subscriptions must split its budget between them.
 //
 // Each page is fetched with `.all()` and its statement closed before the page is
 // streamed, because better-sqlite3 rejects writes while a cursor is open on the
 // same connection -- and the relay must keep accepting EVENTs, REQs and CLOSEs
 // on other connections while this one is still streaming.
-const REQ_PAGE_SIZE = 50;
+export const REQ_PAGE_SIZE = 50;
 
 // Stream a REQ result set page by page, newest first. Each filter keeps its own
 // `limit`, and the global MAX_QUERY_LIMIT cap still applies across the union.
 // Pages are read with a (created_at, id) keyset cursor so events sharing a
-// timestamp are neither skipped nor repeated between pages.
-export function* iterateEvents(filters: Filter[]): Generator<NostrEvent> {
+// timestamp are neither skipped nor repeated between pages. `pageSize` is
+// consulted before every page, so the caller can shrink pages as a connection
+// accumulates streams that are waiting on a slow client.
+export function* iterateEventPages(
+  filters: Filter[],
+  pageSize: () => number
+): Generator<NostrEvent[]> {
   const seen = new Set<string>();
 
   for (const filter of filters) {
@@ -225,19 +232,22 @@ export function* iterateEvents(filters: Filter[]): Generator<NostrEvent> {
 
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
       const sql = `SELECT e.* FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
-      const pageSize = Math.min(REQ_PAGE_SIZE, limit - fetched);
-      const params = [...joinParams, ...whereParams, pageSize];
+      const size = Math.min(REQ_PAGE_SIZE, limit - fetched, Math.max(1, pageSize()));
+      const params = [...joinParams, ...whereParams, size];
 
       const rows = prepare(sql).all(...params) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
       if (!rows.length) break;
+      const page: NostrEvent[] = [];
       for (const row of rows) {
         fetched += 1;
         cursor = { createdAt: row.created_at, id: row.id };
         if (seen.has(row.id)) continue;
         seen.add(row.id);
-        yield { ...row, tags: JSON.parse(row.tags) };
-        if (seen.size >= MAX_QUERY_LIMIT) return;
+        page.push({ ...row, tags: JSON.parse(row.tags) });
+        if (seen.size >= MAX_QUERY_LIMIT) break;
       }
+      if (page.length) yield page;
+      if (seen.size >= MAX_QUERY_LIMIT) return;
     }
   }
 }

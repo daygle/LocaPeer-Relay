@@ -1187,6 +1187,102 @@ test('a paused client cannot make the relay buffer a large REQ result set', asyn
   publisher.ws.close();
 });
 
+test('a paused client with several subscriptions cannot retain a page each', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+  });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  async function retainedEvents() {
+    const res = await fetch(`http://127.0.0.1:${adminPort}/metrics`);
+    const match = /^relay_req_retained_events (\d+)$/m.exec(await res.text());
+    assert.ok(match, 'expected the retained-events metric on /metrics');
+    return parseInt(match[1], 10);
+  }
+
+  const publisher = await connect();
+  const body = 'y'.repeat(48 * 1024);
+  const events = Array.from({ length: 100 }, (_, i) =>
+    makeEvent({ kind: 1040, content: `${i}:${body}` })
+  );
+  for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  const stored = await waitFor(
+    () => events.every((e) => publisher.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true)),
+    20000
+  );
+  assert.equal(stored, true, 'expected every event to be stored');
+
+  // Many subscriptions, one reader: each stream fetches a page and holds it
+  // until the client drains, so the connection must split one row budget
+  // between them instead of retaining a full page per subscription.
+  const SUBS = 8;
+  const slow = await connect();
+  const socket = slow.ws._socket;
+  assert.ok(socket, 'expected the underlying TCP socket');
+  socket.pause();
+  for (let i = 0; i < SUBS; i++) {
+    slow.ws.send(JSON.stringify(['REQ', `slow-${i}`, { kinds: [1040], limit: 1000 }]));
+  }
+
+  let held = 0;
+  const startDeadline = Date.now() + 5000;
+  while (Date.now() < startDeadline) {
+    held = await retainedEvents();
+    if (held >= SUBS) break;
+    await wait(50);
+  }
+  assert.ok(held >= SUBS, `expected every paused subscription to hold a page, saw ${held}`);
+
+  let peak = held;
+  const deadline = Date.now() + 500;
+  while (Date.now() < deadline) {
+    peak = Math.max(peak, await retainedEvents());
+    await wait(50);
+  }
+  // One full page plus a single event for each further paused stream.
+  assert.ok(
+    peak < 70,
+    `expected the connection to hold about one page across ${SUBS} paused streams, saw ${peak} events`
+  );
+  assert.ok(
+    peak < SUBS * 50,
+    `expected far fewer than one page per subscription, saw ${peak} for ${SUBS} streams`
+  );
+
+  // Resuming delivers every subscription in full: the shared budget must not
+  // drop or truncate events.
+  socket.resume();
+  const complete = await waitFor(() => {
+    const counts = new Array(SUBS).fill(0);
+    const eose = new Array(SUBS).fill(false);
+    for (const m of slow.messages) {
+      if (typeof m[1] !== 'string' || !m[1].startsWith('slow-')) continue;
+      const i = Number(m[1].slice('slow-'.length));
+      if (m[0] === 'EVENT') counts[i] += 1;
+      else if (m[0] === 'EOSE') eose[i] = true;
+    }
+    return counts.every((n) => n === events.length) && eose.every(Boolean);
+  }, 30000);
+  assert.equal(complete, true, 'expected every subscription to finish after resuming');
+
+  // The held pages are released once the streams finish.
+  let remaining = null;
+  const drainDeadline = Date.now() + 3000;
+  while (Date.now() < drainDeadline) {
+    remaining = await retainedEvents();
+    if (remaining === 0) break;
+    await wait(50);
+  }
+  assert.equal(remaining, 0, 'expected the finished streams to release their pages');
+
+  slow.ws.close();
+  publisher.ws.close();
+});
+
 test('admin API: serves the panel with a strict CSP and no-store caching', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });

@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes } from 'crypto';
-import { saveEvent, iterateEvents, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, REQ_PAGE_SIZE, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -36,6 +36,12 @@ const SEND_DRAIN_TIMEOUT_MS = 30_000;
 // Last-resort cap for frames outside a REQ stream (broadcast, notices): a
 // connection queued past this is a dead reader, not a slow one.
 const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
+
+// Events one connection may be holding in fetched-but-unsent pages across all
+// of its subscriptions. A single stream may buffer a full page; a connection
+// with several streams waiting on a paused client splits this budget between
+// them, so 20 paused subscriptions cannot each retain 50 large events.
+const REQ_RETAINED_ROWS_PER_CONNECTION = 50;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
 // periodically. Expired rows (crashed processes) are purged on the next
@@ -85,6 +91,11 @@ function runRetention(days: number): void {
 interface Client {
   ws: WebSocket;
   subs: Map<string, Subscription>;
+  // Streams currently delivering a stored result set on this connection, and
+  // the events they hold in fetched-but-unsent pages (bounded by
+  // REQ_RETAINED_ROWS_PER_CONNECTION).
+  streams: number;
+  retainedRows: number;
   ip: string;
   tokens: number;
   lastRefill: number;
@@ -294,14 +305,33 @@ function sendAndFlush(ws: WebSocket, msg: unknown[]): Promise<boolean> {
   });
 }
 
-// Stream a stored result set to one subscription, pausing whenever the client
-// stops draining its socket. Stops early when the subscription is closed or
-// replaced, or when the client is too slow to keep at all.
+// How many events this connection may fetch for one page right now: the rows it
+// is not already holding, split between its live streams.
+function streamPageSize(client: Client): number {
+  const streams = Math.max(1, client.streams);
+  const available = REQ_RETAINED_ROWS_PER_CONNECTION - client.retainedRows;
+  return Math.max(1, Math.min(REQ_PAGE_SIZE, Math.floor(available / streams)));
+}
+
+function dropSlowConsumer(client: Client, sub: Subscription): void {
+  log(`[!] ${client.ip} slow consumer on "${sub.id}", dropping connection`);
+  try {
+    client.ws.terminate();
+  } catch {
+    // best-effort
+  }
+}
+
+// Stream a stored result set to one subscription a page at a time, releasing
+// each event as soon as it is flushed and pausing whenever the client stops
+// draining its socket. Stops early when the subscription is closed or replaced,
+// or when the client is too slow to keep at all.
 async function streamStoredEvents(
   client: Client,
   sub: Subscription,
-  events: Generator<NostrEvent>
+  pages: Generator<NostrEvent[]>
 ): Promise<void> {
+  client.streams += 1;
   try {
     for (;;) {
       // CLOSE, or a new REQ reusing the id, ends this stream.
@@ -310,26 +340,44 @@ async function streamStoredEvents(
         client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
         !(await waitForSendBuffer(client.ws))
       ) {
-        log(`[!] ${client.ip} slow consumer on "${sub.id}", dropping connection`);
-        try {
-          client.ws.terminate();
-        } catch {
-          // best-effort
-        }
+        dropSlowConsumer(client, sub);
         return;
       }
-      const next = events.next();
+
+      const next = pages.next();
       if (next.done) break;
-      if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, next.value]))) return;
+
+      const page = next.value;
+      let held = page.length;
+      client.retainedRows += held;
+      try {
+        for (const event of page) {
+          if (client.subs.get(sub.id) !== sub) return;
+          if (
+            client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
+            !(await waitForSendBuffer(client.ws))
+          ) {
+            dropSlowConsumer(client, sub);
+            return;
+          }
+          if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, event]))) return;
+          held -= 1;
+          client.retainedRows -= 1;
+        }
+      } finally {
+        // Anything still unsent when the stream stopped is released here.
+        client.retainedRows -= held;
+      }
     }
     send(client.ws, ['EOSE', sub.id]);
   } catch (err) {
     error(`[!] ${client.ip} stream error:`, err);
     send(client.ws, ['NOTICE', 'error: internal error']);
   } finally {
+    client.streams -= 1;
     // Stop the generator early so an abandoned stream reads no more rows.
     try {
-      events.return(undefined);
+      pages.return(undefined);
     } catch {
       // best-effort
     }
@@ -374,7 +422,8 @@ function handleReq(client: Client, data: unknown[]): void {
   // Streamed, not awaited: events are read and written a page at a time as the
   // client drains, so the process stays responsive to CLOSE, to EVENTs on other
   // connections, and to the admin panel while a large result set is delivered.
-  void streamStoredEvents(client, sub, iterateEvents(filters));
+  // The page size is chosen per page from what the connection can still hold.
+  void streamStoredEvents(client, sub, iterateEventPages(filters, () => streamPageSize(client)));
 }
 
 function handleClose(client: Client, data: unknown[]): void {
@@ -659,6 +708,8 @@ export function createRelay(port: number): http.Server {
       ws,
       subs: new Map(),
       ip,
+      streams: 0,
+      retainedRows: 0,
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
       violations: 0,
@@ -720,6 +771,14 @@ export function getActiveConnections(): number {
 
 export function getMaxConnectionsSeen(): number {
   return maxConnectionsSeen;
+}
+
+// Stored events currently held in fetched-but-unsent REQ pages across all
+// connections. Exposed through /metrics to make the retention bound visible.
+export function getRetainedReqEvents(): number {
+  let total = 0;
+  for (const client of clients) total += client.retainedRows;
+  return total;
 }
 
 // Bytes currently queued in ws send buffers across all connections. Exposed

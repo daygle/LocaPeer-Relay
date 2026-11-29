@@ -4,7 +4,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
-import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, getBufferedSendBytes, relayEvents } from './relay';
+import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, getBufferedSendBytes, getRetainedReqEvents, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, verifyAdmin } from './auth';
 import { log, error } from './log';
 
@@ -237,6 +237,7 @@ function getStats(): Record<string, unknown> {
     tunnel: getTunnelStatus(),
     bansActive: countActiveBans(),
     sendBufferBytes: getBufferedSendBytes(),
+    reqRetainedEvents: getRetainedReqEvents(),
   };
 }
 
@@ -341,6 +342,10 @@ export function startAdminServer(): http.Server {
           '# HELP relay_ws_send_buffer_bytes Bytes queued in WebSocket send buffers; a sustained value near the high-water mark means a client is not reading.',
           '# TYPE relay_ws_send_buffer_bytes gauge',
           `relay_ws_send_buffer_bytes ${stats.sendBufferBytes}`,
+          '',
+          '# HELP relay_req_retained_events Stored events held in fetched-but-unsent REQ pages; bounded per connection and split between its paused subscriptions.',
+          '# TYPE relay_req_retained_events gauge',
+          `relay_req_retained_events ${stats.reqRetainedEvents}`,
           '',
           '# HELP relay_uptime_seconds Relay uptime in seconds.',
           '# TYPE relay_uptime_seconds gauge',
