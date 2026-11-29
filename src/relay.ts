@@ -15,6 +15,11 @@ import { log, error } from './log';
 // Largest WebSocket frame accepted; also the ceiling for MAX_EVENT_SIZE.
 const WS_MAX_PAYLOAD = 1024 * 1024;
 
+// Allowance for client clock skew. An event dated further ahead would sort
+// above every real event in an ordered query and would outlive retention,
+// which only prunes timestamps in the past.
+const MAX_FUTURE_SKEW_SECONDS = 15 * 60;
+
 // Lower bound for the consecutive rate-limit violations that close a
 // connection. The effective ceiling also covers a full burst: LocaPeer re-sends
 // its whole outbox when a socket opens, and a client that was offline with a
@@ -258,6 +263,13 @@ function handleEvent(client: Client, data: unknown[]): void {
     return;
   }
   const event = raw as NostrEvent;
+
+  // Cheap and before the hash/signature work: a future timestamp cannot be
+  // allowed to sit ahead of real events or escape the retention cutoff.
+  if (event.created_at > Math.floor(Date.now() / 1000) + MAX_FUTURE_SKEW_SECONDS) {
+    send(client.ws, ['OK', event.id, false, 'invalid: created_at is too far in the future']);
+    return;
+  }
 
   // Cheap checks first: the serialized form is needed for both the size cap
   // and the id hash, so compute it once here.

@@ -232,6 +232,40 @@ test('rejects an event whose id does not match its contents', async (t) => {
   client.ws.close();
 });
 
+test('rejects an event dated too far in the future', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const now = Math.floor(Date.now() / 1000);
+
+  // An hour ahead would sort above every real event in an ordered query and
+  // would never fall inside the past-only retention cutoff.
+  const future = makeEvent({ createdAt: now + 60 * 60 });
+  client.ws.send(JSON.stringify(['EVENT', future]));
+  const rejected = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === future.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === future.id);
+  assert.equal(rejected, true, 'expected an OK response');
+  assert.equal(msg[2], false);
+  assert.match(msg[3], /created_at.*future/);
+
+  // Ordinary client clock skew inside the allowance is still accepted.
+  const skewed = makeEvent({ createdAt: now + 60 });
+  client.ws.send(JSON.stringify(['EVENT', skewed]));
+  const accepted = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === skewed.id));
+  const okMsg = client.messages.find((m) => m[0] === 'OK' && m[1] === skewed.id);
+  assert.equal(accepted, true, 'expected an OK response');
+  assert.equal(okMsg[2], true, 'an event within the skew allowance must be stored');
+
+  // The rejected event was never stored, so a REQ cannot return it.
+  client.ws.send(JSON.stringify(['REQ', 'future-check', { ids: [future.id] }]));
+  const eose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'future-check'));
+  assert.equal(eose, true, 'expected EOSE');
+  const returned = client.messages.some((m) => m[0] === 'EVENT' && m[1] === 'future-check');
+  assert.equal(returned, false, 'the future-dated event must not be stored');
+  client.ws.close();
+});
+
 test('rejects an event with a bad signature', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());

@@ -419,6 +419,9 @@ Every LocaPeer subscription uses a `#p` tag filter on the recipient's pubkey
 with `kinds` and `since`; the relay supports those filters (plus `ids`,
 `authors`, `until` and `limit`, with id/author prefixes). A single REQ returns
 at most 1000 events, which is exactly the catch-up `limit` the app asks for.
+Events dated more than 15 minutes ahead of the relay's clock are rejected with
+`invalid: created_at is too far in the future`, so a future timestamp cannot
+outrank real events in ordered results or outlive the retention cutoff.
 
 ## License
 
