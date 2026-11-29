@@ -665,6 +665,19 @@ export function countLiveConnectionsByIp(): Record<string, number> {
   return out;
 }
 
+// The expiration backfill scans every stored event, so the database records
+// that the one-time scan finished; later starts skip it.
+const EXPIRATION_BACKFILL_KEY = 'expiration_backfill_done';
+
+export function isExpirationBackfillDone(): boolean {
+  const row = metaGet.get(EXPIRATION_BACKFILL_KEY) as { value: string } | undefined;
+  return row?.value === '1';
+}
+
+export function markExpirationBackfillDone(): void {
+  metaSet.run(EXPIRATION_BACKFILL_KEY, '1');
+}
+
 export function getSharedMaxConnections(): number {
   const row = metaGet.get(CONNECTION_PEAK_KEY) as { value: string } | undefined;
   if (!row) return 0;

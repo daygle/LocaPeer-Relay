@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -115,9 +115,16 @@ function runSizeBackfill(): void {
 
 function runExpirationBackfill(): void {
   if (expirationBackfillRunning) return;
+  // The scan reads every stored event, so the database records that it has
+  // completed; only a database upgraded from before NIP-40 scans at all.
+  if (isExpirationBackfillDone()) {
+    runMaintenance();
+    return;
+  }
   expirationBackfillRunning = true;
   let cursor = 0;
   let total = 0;
+  let completed = false;
   const step = (): void => {
     try {
       const result = backfillEventExpirations(cursor, EXPIRATION_BACKFILL_BATCH);
@@ -127,11 +134,20 @@ function runExpirationBackfill(): void {
         setImmediate(step);
         return;
       }
+      completed = true;
       if (total > 0) log(`[migrate] recorded expirations for ${total} existing events`);
     } catch (err) {
+      // No marker: the next start retries the scan.
       error('[!] event expiration backfill error:', err);
     }
     expirationBackfillRunning = false;
+    if (completed) {
+      try {
+        markExpirationBackfillDone();
+      } catch (err) {
+        error('[!] could not record the expiration backfill:', err);
+      }
+    }
     // Now that every stored expiration is known, prune the expired ones and
     // reclaim the pages they held before the relay settles into its hourly
     // maintenance.

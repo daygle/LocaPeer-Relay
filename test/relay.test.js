@@ -2090,6 +2090,8 @@ test('NIP-40: maintenance removes expired events, including ones stored before t
     'legacy',
     'c'.repeat(128)
   );
+  // A database upgraded from before NIP-40 has not run the one-time scan yet.
+  seed.prepare("DELETE FROM relay_meta WHERE key = 'expiration_backfill_done'").run();
   seed.close();
 
   await wait(3000);
@@ -2113,4 +2115,62 @@ test('NIP-40: maintenance removes expired events, including ones stored before t
 
   assert.equal(pruned, true, `expected maintenance to prune both expired events, ${remaining} left`);
   assert.equal(expirationRows, 0, 'expiration rows should be removed with their events');
+});
+
+test('NIP-40: the expiration backfill records completion so restarts skip the scan', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `expire-marker-${process.pid}-${Date.now()}.db`);
+  t.after(() => {
+    for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  });
+
+  // A fresh database has nothing to scan, but completing the scan is recorded.
+  const first = await startRelay({}, { dbPath, keepDbFiles: true });
+  const probe = new Database(dbPath, { readonly: true });
+  let marker;
+  const recorded = await waitFor(() => {
+    marker = probe.prepare("SELECT value FROM relay_meta WHERE key = 'expiration_backfill_done'").get();
+    return marker?.value === '1';
+  }, 5000);
+  probe.close();
+  await first.kill();
+  assert.equal(recorded, true, 'the completed backfill should be recorded in the database');
+
+  // Only that one-time scan could discover this row. A restart must not scan,
+  // so the event stays untouched.
+  const legacyId = createHash('sha256').update('marker-legacy').digest('hex');
+  const past = Math.floor(Date.now() / 1000) - 60;
+  const seed = new Database(dbPath);
+  seed.prepare(
+    'INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    legacyId,
+    'a'.repeat(64),
+    past,
+    1,
+    JSON.stringify([['expiration', String(past)]]),
+    'legacy',
+    'c'.repeat(128)
+  );
+  seed.close();
+
+  const restarted = await startRelay({}, { dbPath, keepDbFiles: true });
+  t.after(() => restarted.kill());
+  await wait(1500);
+
+  const check = new Database(dbPath, { readonly: true });
+  const expirationRows = check
+    .prepare('SELECT COUNT(*) AS n FROM event_expirations WHERE event_id = ?')
+    .get(legacyId).n;
+  const eventRows = check.prepare('SELECT COUNT(*) AS n FROM events WHERE id = ?').get(legacyId).n;
+  check.close();
+
+  assert.equal(expirationRows, 0, 'a restart must not rescan stored events');
+  assert.equal(eventRows, 1, 'the seeded event should be left alone once the scan is recorded');
 });
