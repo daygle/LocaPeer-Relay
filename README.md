@@ -1,6 +1,6 @@
 # LocaPeer Relay
 
-A self-hostable [Nostr](https://nostr.com) relay built for [LocaPeer](https://github.com/daygle/LocaPeer). Implements [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) event deletion and [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md) relay information, and stores events in a local SQLite database.
+A self-hostable [Nostr](https://nostr.com) relay built for [LocaPeer](https://github.com/daygle/LocaPeer). Implements [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) event deletion and [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md) relay information, and stores events in a local SQLite database. Replaceable and addressable events follow NIP-01: only the newest version per author (and `d` tag) is kept, and an older version sent later is refused.
 
 ## Quick start with Docker (recommended)
 

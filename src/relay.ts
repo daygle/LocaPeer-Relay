@@ -444,13 +444,21 @@ function handleEvent(client: Client, data: unknown[]): void {
   }
 
   const saved = saveEvent(event);
-  send(client.ws, ['OK', event.id, saved, saved ? '' : 'error: could not save event']);
-
-  if (saved) {
-    if (event.kind === DELETION_KIND) applyDeletion(event);
-    broadcastEvent(event);
-    relayEvents.emit('stats');
+  if (saved === 'stale') {
+    // NIP-01: a replaceable or addressable event keeps only its newest version,
+    // so an older one is refused rather than stored next to it.
+    send(client.ws, ['OK', event.id, false, 'duplicate: a newer version of this event is already stored']);
+    return;
   }
+  if (saved === 'duplicate') {
+    send(client.ws, ['OK', event.id, true, 'duplicate: already have this event']);
+    return;
+  }
+
+  send(client.ws, ['OK', event.id, true, '']);
+  if (event.kind === DELETION_KIND) applyDeletion(event);
+  broadcastEvent(event);
+  relayEvents.emit('stats');
 }
 
 // Resolve once the client's send buffer has drained below the low-water mark,

@@ -271,32 +271,107 @@ function prepare(sql: string): Prepared {
   return stmt;
 }
 
-const storeEvent = db.transaction((event: NostrEvent) => {
+// NIP-01 replaceable events keep only the newest per (kind, pubkey): kinds 0
+// and 3, and 10000-19999. Addressable events (30000-39999) keep the newest per
+// (kind, pubkey, d). Ties go to the lowest id.
+function replacementOf(event: NostrEvent): { kind: number; pubkey: string; d: string | null } | null {
+  if (event.kind >= 30000 && event.kind < 40000) {
+    const dTag = event.tags.find((tag) => tag[0] === 'd');
+    return { kind: event.kind, pubkey: event.pubkey, d: dTag && dTag.length > 1 ? dTag[1] : '' };
+  }
+  if (event.kind === 0 || event.kind === 3 || (event.kind >= 10000 && event.kind < 20000)) {
+    return { kind: event.kind, pubkey: event.pubkey, d: null };
+  }
+  return null;
+}
+
+const findReplaceable = db.prepare(`
+  SELECT id, created_at FROM events
+  WHERE kind = ? AND pubkey = ? AND id != ?
+  ORDER BY created_at DESC, id ASC LIMIT 1
+`);
+
+// An addressable event matches by its first d tag; an event without one is the
+// empty d address, as in NIP-01.
+const findAddressable = db.prepare(`
+  SELECT e.id, e.created_at FROM events e
+  LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
+  WHERE e.kind = ? AND e.pubkey = ? AND e.id != ? AND COALESCE(t.value, '') = ?
+  ORDER BY e.created_at DESC, e.id ASC LIMIT 1
+`);
+
+const staleReplaceable = db.prepare(`
+  SELECT id FROM events
+  WHERE kind = ? AND pubkey = ? AND id != ?
+    AND (created_at < ? OR (created_at = ? AND id > ?))
+`);
+
+const staleAddressable = db.prepare(`
+  SELECT DISTINCT e.id FROM events e
+  LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
+  WHERE e.kind = ? AND e.pubkey = ? AND e.id != ?
+    AND (e.created_at < ? OR (e.created_at = ? AND e.id > ?))
+    AND COALESCE(t.value, '') = ?
+`);
+
+const deleteEventById = db.prepare('DELETE FROM events WHERE id = ?');
+
+export type SaveResult = 'stored' | 'duplicate' | 'stale';
+
+const storeEvent = db.transaction((event: NostrEvent): SaveResult => {
   const tags = JSON.stringify(event.tags);
+  const identity = replacementOf(event);
+  if (identity) {
+    const existing = (identity.d === null
+      ? findReplaceable.get(identity.kind, identity.pubkey, event.id)
+      : findAddressable.get(identity.kind, identity.pubkey, event.id, identity.d)) as
+      | { id: string; created_at: number }
+      | undefined;
+    if (existing) {
+      const incumbentWins =
+        existing.created_at > event.created_at ||
+        (existing.created_at === event.created_at && existing.id < event.id);
+      if (incumbentWins) return 'stale';
+    }
+  }
+
   const result = insertEvent.run({
     ...event,
     tags,
   });
-  if (result.changes > 0) {
-    // Stored so the paged REQ reader can size a page without reading bodies;
-    // must match the SQL backfill above.
-    insertEventSize.run(
-      event.id,
-      Buffer.byteLength(event.content) + Buffer.byteLength(tags) + FRAME_OVERHEAD_BYTES
-    );
-    const expiresAt = expirationOf(event.tags);
-    if (expiresAt !== null) insertEventExpiration.run(event.id, expiresAt);
-    for (const tag of event.tags) {
-      if (tag.length >= 2 && tag[0].length === 1) {
-        insertTag.run(event.id, tag[0], tag[1]);
-      }
+  if (result.changes === 0) return 'duplicate';
+
+  // Stored so the paged REQ reader can size a page without reading bodies;
+  // must match the SQL backfill above.
+  insertEventSize.run(
+    event.id,
+    Buffer.byteLength(event.content) + Buffer.byteLength(tags) + FRAME_OVERHEAD_BYTES
+  );
+  const expiresAt = expirationOf(event.tags);
+  if (expiresAt !== null) insertEventExpiration.run(event.id, expiresAt);
+  for (const tag of event.tags) {
+    if (tag.length >= 2 && tag[0].length === 1) {
+      insertTag.run(event.id, tag[0], tag[1]);
     }
   }
-  return result.changes > 0;
+
+  // The new version won: drop the older ones (and same-timestamp rows with a
+  // higher id) so versions cannot accumulate, including rows written before
+  // replacement was implemented.
+  if (identity) {
+    const rows = (identity.d === null
+      ? staleReplaceable.all(identity.kind, identity.pubkey, event.id, event.created_at, event.created_at, event.id)
+      : staleAddressable.all(identity.kind, identity.pubkey, event.id, event.created_at, event.created_at, event.id, identity.d)) as Array<{
+      id: string;
+    }>;
+    for (const row of rows) deleteEventById.run(row.id);
+  }
+
+  return 'stored';
 });
 
-export function saveEvent(event: NostrEvent): boolean {
-  return storeEvent(event) as boolean;
+export function saveEvent(event: NostrEvent): SaveResult {
+  return storeEvent(event) as SaveResult;
 }
 
 // LocaPeer's heartbeat catch-up asks for up to 1000 events in one REQ; a
