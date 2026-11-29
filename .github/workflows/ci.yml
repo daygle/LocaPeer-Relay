@@ -61,3 +61,40 @@ jobs:
           tags: locapeer-relay:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Building the image does not prove it starts: the entrypoint, the native
+      # better-sqlite3 addon and the data volume can all fail at runtime. Run it
+      # and require /api/health to answer (it also runs a database query).
+      - name: Run the image and probe /api/health
+        run: |
+          set -euo pipefail
+
+          docker run -d --name relay-smoke \
+            -p 17777:7777 \
+            -p 18080:8080 \
+            locapeer-relay:ci
+
+          cleanup() { docker rm -f relay-smoke >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          body=""
+          for attempt in $(seq 1 30); do
+            if body=$(curl -fsS --max-time 2 http://127.0.0.1:18080/api/health); then
+              echo "health: $body"
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::/api/health did not answer within 30s"
+              docker logs relay-smoke
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # Answering once is not enough: the process must still be running.
+          test "$(docker inspect -f '{{.State.Running}}' relay-smoke)" = "true"
+
+          # The relay only reports ok after querying SQLite, so this covers the
+          # native addon; the file proves the data volume is writable.
+          echo "$body" | grep -q '"ok":true'
+          docker exec relay-smoke test -s /data/relay.db
