@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -61,6 +61,33 @@ let lastRetentionCheck = 0;
 // Events deleted per retention batch; the relay serves traffic between batches.
 const RETENTION_BATCH_SIZE = 500;
 let retentionRunning = false;
+
+// Stored event sizes for rows written before the size column existed are filled
+// in after startup, in batches, so an upgraded database serves traffic while the
+// backlog is converted.
+const SIZE_BACKFILL_BATCH = 500;
+let sizeBackfillRunning = false;
+
+function runSizeBackfill(): void {
+  if (sizeBackfillRunning) return;
+  sizeBackfillRunning = true;
+  let total = 0;
+  const step = (): void => {
+    try {
+      const updated = backfillEventSizes(SIZE_BACKFILL_BATCH);
+      total += updated;
+      if (updated === SIZE_BACKFILL_BATCH) {
+        setImmediate(step);
+        return;
+      }
+      if (total > 0) log(`[migrate] recorded sizes for ${total} existing events`);
+    } catch (err) {
+      error('[!] event size backfill error:', err);
+    }
+    sizeBackfillRunning = false;
+  };
+  setImmediate(step);
+}
 
 // Delete events older than `days` in batches, yielding to the event loop
 // between them so clients and the admin panel stay responsive however large
@@ -557,6 +584,10 @@ function buildNip11(): object {
 }
 
 export function createRelay(port: number): http.Server {
+  // Finish upgrading a database written by an older release: rows get their
+  // stored size in the background so REQ pages can be sized without reading them.
+  runSizeBackfill();
+
   // Create an HTTP server so we can handle NIP-11 requests before the
   // WebSocket upgrade. ws attaches to the 'upgrade' event.
   const httpServer = http.createServer();

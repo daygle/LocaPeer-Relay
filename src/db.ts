@@ -16,7 +16,26 @@ db.pragma('synchronous = NORMAL');
 db.pragma('foreign_keys = ON');
 db.pragma('busy_timeout = 5000');
 
-db.exec(`
+// Per-event wire overhead (JSON framing, id, signature, tag separators) added
+// to an event's content and tags when measuring how much a page will hold.
+const FRAME_OVERHEAD_BYTES = 256;
+
+// Size assumed for an event with no row in `event_sizes`: events written before
+// that table existed, until the background backfill reaches them. It is the
+// largest frame the relay accepts, so a page can never overshoot on them.
+const UNKNOWN_EVENT_BYTES = 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Schema and migrations
+//
+// `PRAGMA user_version` records the schema version. Each entry upgrades exactly
+// one version, inside a transaction that also bumps the version, so a failed
+// upgrade leaves the database on the version it started from. Migration 1 is
+// the base schema (it also repairs missing indexes on older databases); later
+// ones must stay idempotent for databases that already have part of the change.
+// ---------------------------------------------------------------------------
+
+const BASE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     pubkey TEXT NOT NULL,
@@ -80,11 +99,62 @@ db.exec(`
     expires_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_bans_expires ON bans(expires_at);
+`;
+
+const MIGRATIONS: Array<() => void> = [
+  // 1: the base schema.
+  () => db.exec(BASE_SCHEMA),
+  // 2: store each event's size in a side table so a REQ page can be sized
+  // without reading bodies. It is a table rather than a column on purpose: a
+  // column added after the content column lands in the row's overflow chain, so
+  // reading it would read the event body too, which is exactly what the size is
+  // there to avoid. A row here is a few bytes and is found by primary key.
+  // Existing rows are backfilled in the background.
+  () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS event_sizes (
+        event_id TEXT PRIMARY KEY,
+        bytes INTEGER NOT NULL,
+        FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE
+      )
+    `);
+  },
+];
+
+function migrate(): void {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  for (let version = current + 1; version <= MIGRATIONS.length; version += 1) {
+    db.transaction(() => {
+      MIGRATIONS[version - 1]();
+      db.pragma(`user_version = ${version}`);
+    })();
+  }
+}
+
+migrate();
+
+// Events written before the size table existed have no row here until this
+// runs. The relay calls it in batches after startup so a large backlog is
+// converted without blocking traffic; a batch is its own transaction.
+const backfillEventSizesStmt = db.prepare(`
+  INSERT OR IGNORE INTO event_sizes (event_id, bytes)
+  SELECT e.id, length(CAST(e.content AS BLOB)) + length(CAST(e.tags AS BLOB)) + ${FRAME_OVERHEAD_BYTES}
+  FROM events e LEFT JOIN event_sizes s ON s.event_id = e.id
+  WHERE s.event_id IS NULL
+  LIMIT ?
 `);
+
+export function backfillEventSizes(batchSize = 200): number {
+  return backfillEventSizesStmt.run(batchSize).changes;
+}
 
 const insertEvent = db.prepare(`
   INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig)
   VALUES (@id, @pubkey, @created_at, @kind, @tags, @content, @sig)
+`);
+
+const insertEventSize = db.prepare(`
+  INSERT OR REPLACE INTO event_sizes (event_id, bytes) VALUES (?, ?)
 `);
 
 const insertTag = db.prepare(`
@@ -109,11 +179,18 @@ function prepare(sql: string): Prepared {
 }
 
 const storeEvent = db.transaction((event: NostrEvent) => {
+  const tags = JSON.stringify(event.tags);
   const result = insertEvent.run({
     ...event,
-    tags: JSON.stringify(event.tags),
+    tags,
   });
   if (result.changes > 0) {
+    // Stored so the paged REQ reader can size a page without reading bodies;
+    // must match the SQL backfill above.
+    insertEventSize.run(
+      event.id,
+      Buffer.byteLength(event.content) + Buffer.byteLength(tags) + FRAME_OVERHEAD_BYTES
+    );
     for (const tag of event.tags) {
       if (tag.length >= 2 && tag[0].length === 1) {
         insertTag.run(event.id, tag[0], tag[1]);
@@ -151,26 +228,22 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
   return { sql: `(${conds.join(' OR ')})`, params };
 }
 
-// Upper bound on events per page when streaming a REQ result set. LocaPeer
-// stores images and files inline (~310 KB per kind-1040 event), so the
-// 1000-event catch-up cap is ~300 MB of bodies: fetching it a page at a time
-// keeps the relay's memory bounded while the client drains, instead of building
-// the whole array (and then the whole socket queue) up front. Within that row
-// ceiling the caller's byte budget decides the page (see `pageBudget`), because
-// a connection with several paused subscriptions must split it between them.
+// Rows measured per scan window when streaming a REQ result set. This is not a
+// page cap: a page keeps taking candidates (reading another window when these
+// run out) until the caller's byte budget is spent, so a page of small events
+// can hold many more rows than this, and a page of LocaPeer-sized events holds
+// only a few. Windows only need to be large enough that filling one budget-sized
+// page rarely needs a second query.
 //
-// Each page is fetched with `.all()` and its statement closed before the page is
-// streamed, because better-sqlite3 rejects writes while a cursor is open on the
-// same connection -- and the relay must keep accepting EVENTs, REQs and CLOSEs
-// on other connections while this one is still streaming.
-export const REQ_PAGE_SIZE = 50;
-
-// Per-event wire overhead (JSON framing, id, signature, tag separators) added
-// to an event's content and tags when measuring how much a page will hold.
-const FRAME_OVERHEAD_BYTES = 256;
+// Each window is fetched with `.all()` and its statement closed before the page
+// is streamed, because better-sqlite3 rejects writes while a cursor is open on
+// the same connection -- and the relay must keep accepting EVENTs, REQs and
+// CLOSEs on other connections while this one is still streaming.
+export const SCAN_WINDOW_ROWS = 50;
 
 // Serialized size of a stored event, used for the relay's retained-byte
-// accounting. The paged reader below estimates the same quantity in SQL.
+// accounting. The same size is stored in `event_sizes` (see the migration and
+// `saveEvent`), so the reader can size a page without reading event bodies.
 export function eventBytes(event: NostrEvent): number {
   let tags = 0;
   for (const tag of event.tags) {
@@ -267,14 +340,18 @@ export function* iterateEventPages(
       }
 
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-      const sql = `SELECT e.id, e.created_at, length(CAST(e.content AS BLOB)) AS content_bytes, length(e.tags) AS tag_bytes
-        FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
-      const params = [...joinParams, ...whereParams, Math.min(REQ_PAGE_SIZE, limit - fetched)];
+      // Only small columns here: the stored size keeps the scan from reading a
+      // single event body, so a page costs one read of the rows it actually
+      // sends (in the hydrate query below) instead of one to measure and one to
+      // send them.
+      const sql = `SELECT e.id, e.created_at, s.bytes AS size_bytes
+        FROM events e LEFT JOIN event_sizes s ON s.event_id = e.id ${tagJoins.join(' ')} ${where}
+        ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
+      const params = [...joinParams, ...whereParams, Math.min(SCAN_WINDOW_ROWS, limit - fetched)];
       const rows = prepare(sql).all(...params) as {
         id: string;
         created_at: number;
-        content_bytes: number;
-        tag_bytes: number;
+        size_bytes: number | null;
       }[];
       if (!rows.length) return false;
 
@@ -284,7 +361,10 @@ export function* iterateEventPages(
         .map((row) => ({
           id: row.id,
           createdAt: row.created_at,
-          size: row.content_bytes + row.tag_bytes + FRAME_OVERHEAD_BYTES,
+          // Events written before the size table existed have no row there
+          // until the backfill reaches them; treat them as the largest possible
+          // frame so the page budget still holds.
+          size: row.size_bytes ?? UNKNOWN_EVENT_BYTES,
         }));
       return true;
     };

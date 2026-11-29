@@ -201,8 +201,11 @@ scrape_configs:
 
 Your event database persists across updates (it lives in the `relay-data`
 Docker volume, or in the `DB_PATH` file when running without Docker), so
-these steps upgrade the code without losing stored events. The database
-schema is unchanged, so no migration is required.
+these steps upgrade the code without losing stored events. Schema changes are
+migrated automatically on startup: the version is tracked in
+`PRAGMA user_version`, each upgrade runs in a transaction, and values added to
+existing rows are backfilled in the background while the relay serves traffic.
+Take a [backup](#backing-up-the-database) before updating as usual.
 
 ### With Docker
 

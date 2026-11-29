@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomBytes } = require('node:crypto');
 const WebSocket = require('ws');
+const Database = require('better-sqlite3');
 const { schnorr } = require('@noble/curves/secp256k1.js');
 const { hexToBytes } = require('@noble/curves/utils.js');
 
@@ -1355,6 +1356,90 @@ test('a mixed-size filter cannot fetch a page of huge events after a page of sma
 
   slow.ws.close();
   publisher.ws.close();
+});
+
+test('an older database is migrated and gets stored event sizes', async (t) => {
+  const adminPort = nextAdminPort();
+  const dbPath = path.join(TMP_DIR, `legacy-${process.pid}-${Date.now()}.db`);
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+
+  // A database as written by the previous release: no event_sizes table and no
+  // schema version.
+  const legacyEvents = [
+    makeEvent({ content: 'legacy one' }),
+    makeEvent({ content: 'legacy two with more text' }),
+  ];
+  const legacy = new Database(dbPath);
+  legacy.exec(`
+    CREATE TABLE events (
+      id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, created_at INTEGER NOT NULL,
+      kind INTEGER NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL, sig TEXT NOT NULL
+    );
+    CREATE TABLE tags (
+      event_id TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+      FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE
+    );
+    CREATE TABLE conn_leases (token TEXT PRIMARY KEY, pid INTEGER NOT NULL, ip TEXT NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE TABLE ip_state (ip TEXT PRIMARY KEY, tokens REAL NOT NULL, last_refill INTEGER NOT NULL);
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, action TEXT NOT NULL, ip TEXT, detail TEXT);
+    CREATE TABLE bans (ip TEXT PRIMARY KEY, reason TEXT NOT NULL, strikes INTEGER NOT NULL, ban_count INTEGER NOT NULL, banned_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+  `);
+  const insertLegacy = legacy.prepare(
+    'INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (const e of legacyEvents) {
+    insertLegacy.run(e.id, e.pubkey, e.created_at, e.kind, JSON.stringify(e.tags), e.content, e.sig);
+  }
+  legacy.close();
+
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) }, { dbPath });
+  t.after(() => relay.kill());
+
+  // The upgraded relay serves the pre-existing events.
+  const client = await connect();
+  client.ws.send(JSON.stringify(['REQ', 'legacy', { kinds: [1], limit: 10 }]));
+  const gotEose = await waitFor(
+    () => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'legacy'),
+    5000
+  );
+  assert.equal(gotEose, true, 'expected the migrated database to serve REQs');
+  const returned = client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'legacy');
+  assert.equal(returned.length, legacyEvents.length, 'expected the pre-existing events to be returned');
+
+  // The schema was versioned and the background backfill recorded every size.
+  const check = new Database(dbPath, { readonly: true });
+  const version = check.pragma('user_version', { simple: true });
+  assert.ok(version >= 2, `expected schema version 2 or later, saw ${version}`);
+  const sized = await waitFor(() => {
+    const rows = check.prepare('SELECT bytes FROM event_sizes').all();
+    return rows.length === legacyEvents.length && rows.every((row) => row.bytes > 0);
+  }, 5000);
+  assert.equal(sized, true, 'expected the background backfill to record event sizes');
+  for (const event of legacyEvents) {
+    const row = check.prepare('SELECT bytes FROM event_sizes WHERE event_id = ?').get(event.id);
+    assert.ok(
+      row.bytes >= Buffer.byteLength(event.content),
+      'expected the stored size to cover the event content'
+    );
+  }
+  check.close();
+
+  // New writes carry the size from the start.
+  const fresh = makeEvent({ content: 'written after the upgrade' });
+  client.ws.send(JSON.stringify(['EVENT', fresh]));
+  const storedFresh = await waitFor(
+    () => client.messages.some((m) => m[0] === 'OK' && m[1] === fresh.id && m[2] === true),
+    5000
+  );
+  assert.equal(storedFresh, true, 'expected writes to work after the migration');
+
+  const checkFresh = new Database(dbPath, { readonly: true });
+  const freshRow = checkFresh.prepare('SELECT bytes FROM event_sizes WHERE event_id = ?').get(fresh.id);
+  assert.ok(freshRow && freshRow.bytes > 0, 'expected new events to be stored with their size');
+  checkFresh.close();
+
+  client.ws.close();
 });
 
 test('admin API: serves the panel with a strict CSP and no-store caching', async (t) => {
