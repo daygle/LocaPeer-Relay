@@ -1,0 +1,351 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
+const { schnorr } = require('@noble/curves/secp256k1.js');
+const { hexToBytes } = require('@noble/curves/utils.js');
+
+const { PORT, TMP_DIR, makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
+
+// ---------------------------------------------------------------------------
+// Malformed REQ filters must be rejected, never crash the relay
+// ---------------------------------------------------------------------------
+
+const malformedFilters = [
+  ['null filter', ['REQ', 's1', null]],
+  ['string filter', ['REQ', 's2', 'notafilter']],
+  ['number filter', ['REQ', 's3', 42]],
+  ['array filter', ['REQ', 's4', [1, 2]]],
+  ['non-array ids', ['REQ', 's5', { ids: 'notanarray' }]],
+  ['non-array #e', ['REQ', 's6', { '#e': 'xyz' }]],
+  ['non-integer since', ['REQ', 's7', { since: 'yesterday' }]],
+  ['non-positive limit', ['REQ', 's8', { limit: -1 }]],
+  ['ids over cap', ['REQ', 's9', { ids: Array.from({ length: 200 }, () => 'a'.repeat(64)) }]],
+  ['kinds over cap', ['REQ', 's10', { kinds: Array.from({ length: 200 }, (_, i) => i) }]],
+];
+
+for (const [label, payload] of malformedFilters) {
+  test(`rejects ${label} without crashing`, async (t) => {
+    const relay = await startRelay();
+    t.after(() => relay.kill());
+
+    const client = await connect();
+    client.ws.send(JSON.stringify(payload));
+    const gotNotice = await waitFor(() => noticesOf(client.messages).some((n) => n.includes('malformed filter')));
+    client.ws.close();
+
+    assert.equal(relay.alive(), true, 'server must survive a malformed REQ');
+    assert.equal(gotNotice, true, `expected NOTICE rejecting ${label}`);
+  });
+}
+
+test('survives a filter far over the ws maxPayload (connection dropped, no crash)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  client.ws.send(JSON.stringify(['REQ', 'big', { ids: Array.from({ length: 40000 }, () => 'a'.repeat(64)) }]));
+  // Payload exceeds maxPayload (1MB), so the connection should get dropped;
+  // the important assertion is that the server process survives.
+  await wait(500);
+  assert.equal(relay.alive(), true, 'server must survive an oversized message');
+  client.ws.close();
+});
+
+test('accepts a REQ with exactly the max array size (100 ids)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  client.ws.send(JSON.stringify(['REQ', 'ok', { ids: Array.from({ length: 100 }, () => 'a'.repeat(64)) }]));
+  const gotEose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE'));
+  assert.equal(gotEose, true, 'expected EOSE for a valid REQ');
+  client.ws.close();
+});
+
+// ---------------------------------------------------------------------------
+// Malformed / invalid EVENTs
+// ---------------------------------------------------------------------------
+
+test('rejects a structurally invalid EVENT with NOTICE', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  client.ws.send(JSON.stringify(['EVENT', { id: 'x', pubkey: 'y' }]));
+  const gotNotice = await waitFor(() => noticesOf(client.messages).some((n) => n.includes('invalid')));
+  assert.equal(gotNotice, true, 'expected NOTICE for structurally invalid event');
+  client.ws.close();
+});
+
+test('rejects an oversized event (OK false: event too large)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const event = makeEvent({ content: 'x'.repeat(600000) });
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const ok = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ok, true, 'expected an OK response');
+  assert.equal(msg[2], false);
+  assert.match(msg[3], /too large/);
+  client.ws.close();
+});
+
+test('rejects an event whose id does not match its contents', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const event = makeEvent();
+  event.content = 'tampered after id was computed';
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const ok = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ok, true, 'expected an OK response');
+  assert.equal(msg[2], false);
+  assert.match(msg[3], /id does not match/);
+  client.ws.close();
+});
+
+test('rejects an event dated too far in the future', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const now = Math.floor(Date.now() / 1000);
+
+  // An hour ahead would sort above every real event in an ordered query and
+  // would never fall inside the past-only retention cutoff.
+  const future = makeEvent({ createdAt: now + 60 * 60 });
+  client.ws.send(JSON.stringify(['EVENT', future]));
+  const rejected = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === future.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === future.id);
+  assert.equal(rejected, true, 'expected an OK response');
+  assert.equal(msg[2], false);
+  assert.match(msg[3], /created_at.*future/);
+
+  // Ordinary client clock skew inside the allowance is still accepted.
+  const skewed = makeEvent({ createdAt: now + 60 });
+  client.ws.send(JSON.stringify(['EVENT', skewed]));
+  const accepted = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === skewed.id));
+  const okMsg = client.messages.find((m) => m[0] === 'OK' && m[1] === skewed.id);
+  assert.equal(accepted, true, 'expected an OK response');
+  assert.equal(okMsg[2], true, 'an event within the skew allowance must be stored');
+
+  // The rejected event was never stored, so a REQ cannot return it.
+  client.ws.send(JSON.stringify(['REQ', 'future-check', { ids: [future.id] }]));
+  const eose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'future-check'));
+  assert.equal(eose, true, 'expected EOSE');
+  const returned = client.messages.some((m) => m[0] === 'EVENT' && m[1] === 'future-check');
+  assert.equal(returned, false, 'the future-dated event must not be stored');
+  client.ws.close();
+});
+
+test('rejects an event with a bad signature', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  // Build the event with pubkey A but sign with a different key B.
+  const keyA = randomBytes(32);
+  const event = makeEvent({ priv: keyA });
+  const otherKey = randomBytes(32);
+  let badSig = schnorr.sign(hexToBytes(event.id), otherKey);
+  if (typeof badSig.toCompactRawBytes === 'function') badSig = badSig.toCompactRawBytes();
+  event.sig = Buffer.from(badSig).toString('hex');
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const ok = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ok, true, 'expected an OK response');
+  assert.equal(msg[2], false);
+  assert.match(msg[3], /signature/);
+  client.ws.close();
+});
+
+// ---------------------------------------------------------------------------
+// Happy path: store, duplicate, and query events back
+// ---------------------------------------------------------------------------
+
+test('stores a valid signed event, reports duplicates, and returns it via REQ', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const event = makeEvent();
+
+  // Publish twice: first accepted, second reported as duplicate.
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true));
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const dup = await waitFor(() =>
+    client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && typeof m[3] === 'string' && m[3].startsWith('duplicate'))
+  );
+  assert.equal(dup, true, 'expected duplicate OK');
+
+  // Query it back by author + kind.
+  client.ws.send(JSON.stringify(['REQ', 'back', { kinds: [1], authors: [event.pubkey] }]));
+  const gotEvent = await waitFor(() => client.messages.some((m) => m[0] === 'EVENT' && m[1] === 'back' && m[2].id === event.id));
+  const gotEose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'back'));
+  assert.equal(gotEvent, true, 'expected stored event in REQ response');
+  assert.equal(gotEose, true, 'expected EOSE');
+
+  // A filter that matches nothing still gets EOSE, no events.
+  client.ws.send(JSON.stringify(['REQ', 'none', { kinds: [99999] }]));
+  const noneEose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'none'));
+  const stray = client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'none');
+  assert.equal(noneEose, true, 'expected EOSE for empty result');
+  assert.equal(stray.length, 0, 'expected no events for a non-matching filter');
+
+  client.ws.close();
+});
+
+test('matches NIP-01 #p tag filters', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const peer = randomBytes(32);
+  const event = makeEvent({ tags: [['p', Buffer.from(peer).toString('hex')]] });
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id));
+
+  client.ws.send(JSON.stringify(['REQ', 'tag', { '#p': [Buffer.from(peer).toString('hex')] }]));
+  const gotEvent = await waitFor(() => client.messages.some((m) => m[0] === 'EVENT' && m[1] === 'tag' && m[2].id === event.id));
+  assert.equal(gotEvent, true, 'expected event matching #p filter');
+  client.ws.close();
+});
+
+test('matches NIP-01 id prefix filters', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const event = makeEvent();
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true));
+
+  // Query by an 8-char id prefix; must still match the stored event.
+  client.ws.send(JSON.stringify(['REQ', 'prefix', { ids: [event.id.slice(0, 8)] }]));
+  const gotEvent = await waitFor(() =>
+    client.messages.some((m) => m[0] === 'EVENT' && m[1] === 'prefix' && m[2].id === event.id)
+  );
+  assert.equal(gotEvent, true, 'expected event matching id prefix');
+  client.ws.close();
+});
+
+// ---------------------------------------------------------------------------
+// LocaPeer client compatibility
+// ---------------------------------------------------------------------------
+
+test('accepts a LocaPeer inline-image sized event (~320 KB) by default', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  // A 150 KB JPEG, Base64'd, NIP-44 padded and Base64'd again is ~306 KB.
+  const event = makeEvent({ kind: 44, content: 'A'.repeat(320000), tags: [['p', 'b'.repeat(64)]] });
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const ok = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id));
+  const msg = client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ok, true, 'expected an OK response');
+  assert.equal(msg[2], true, `expected acceptance, got: ${msg[3]}`);
+  client.ws.close();
+});
+
+test('answers a rate-limited EVENT with OK false "rate-limited:"', async (t) => {
+  const relay = await startRelay({ RATE_LIMIT_MESSAGES: '1', RATE_LIMIT_BURST: '2' });
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const events = Array.from({ length: 4 }, (_, i) => makeEvent({ content: `burst ${i}` }));
+  for (const e of events) client.ws.send(JSON.stringify(['EVENT', e]));
+  const got = await waitFor(() => events.every((e) => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id)));
+  assert.equal(got, true, 'expected an OK for every EVENT, throttled or not');
+  const limited = client.messages.filter((m) => m[0] === 'OK' && m[2] === false && /^rate-limited:/.test(m[3]));
+  assert.ok(limited.length >= 1, 'expected at least one rate-limited OK');
+  client.ws.close();
+});
+
+test('answers a malformed EVENT with a readable id with OK false "invalid:"', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const id = 'c'.repeat(64);
+  client.ws.send(JSON.stringify(['EVENT', { id, pubkey: 'y' }]));
+  const got = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === id && m[2] === false && /^invalid:/.test(m[3])));
+  assert.equal(got, true, 'expected OK false invalid');
+  client.ws.close();
+});
+
+test('NIP-09: a kind-5 event deletes the author\'s referenced events only', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const author = randomBytes(32);
+  const other = randomBytes(32);
+  const target = makeEvent({ kind: 44, content: 'secret', priv: author });
+  const foreign = makeEvent({ kind: 44, content: 'not yours', priv: other });
+  for (const e of [target, foreign]) {
+    client.ws.send(JSON.stringify(['EVENT', e]));
+    await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === e.id && m[2] === true));
+  }
+
+  const peer = 'd'.repeat(64);
+  const deletion = makeEvent({
+    kind: 5,
+    content: 'Deleting message',
+    tags: [['e', target.id], ['e', foreign.id], ['p', peer]],
+    priv: author,
+  });
+  client.ws.send(JSON.stringify(['EVENT', deletion]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === deletion.id && m[2] === true));
+
+  client.ws.send(JSON.stringify(['REQ', 'del', { ids: [target.id, foreign.id, deletion.id] }]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'del'));
+  const ids = client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'del').map((m) => m[2].id);
+  assert.ok(!ids.includes(target.id), 'author\'s event must be deleted');
+  assert.ok(ids.includes(foreign.id), 'another author\'s event must survive');
+  assert.ok(ids.includes(deletion.id), 'the deletion event itself is kept for offline peers');
+
+  // Re-publishing the deleted event is refused.
+  client.ws.send(JSON.stringify(['EVENT', target]));
+  const blocked = await waitFor(() =>
+    client.messages.some((m) => m[0] === 'OK' && m[1] === target.id && m[2] === false && /^blocked:/.test(m[3]))
+  );
+  assert.equal(blocked, true, 'expected re-published deleted event to be blocked');
+  client.ws.close();
+});
+
+test('honours a REQ limit of 1000 (LocaPeer heartbeat catch-up)', async (t) => {
+  const relay = await startRelay({ RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000' });
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const key = randomBytes(32);
+  const events = Array.from({ length: 600 }, (_, i) => makeEvent({ kind: 1040, content: `hb ${i}`, priv: key }));
+  for (const e of events) client.ws.send(JSON.stringify(['EVENT', e]));
+  await waitFor(() => client.messages.filter((m) => m[0] === 'OK').length >= events.length, 15000);
+
+  client.ws.send(JSON.stringify(['REQ', 'hb', { kinds: [1040], authors: [events[0].pubkey], limit: 1000 }]));
+  await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'hb'), 10000);
+  const got = client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'hb').length;
+  assert.equal(got, 600, 'expected all 600 events, not a 500 cap');
+  client.ws.close();
+});
+
+test('NIP-11 advertises NIP-09 and the event size limit', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const res = await fetch(`http://127.0.0.1:${PORT}/`, { headers: { Accept: 'application/nostr+json' } });
+  const info = await res.json();
+  assert.ok(info.supported_nips.includes(9));
+  assert.equal(info.limitation.max_content_length, 524288);
+  assert.equal(info.limitation.max_limit, 1000);
+});
+

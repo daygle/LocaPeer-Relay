@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "npm run build && node --test test/relay.test.js"
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.js"
   },
   "dependencies": {
     "@noble/curves": "^2.4.0",
