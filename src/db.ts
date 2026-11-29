@@ -923,8 +923,14 @@ export function reclaimFreePages(maxPages: number): { reclaimedPages: number; re
 // Deletes at most `limit` events older than `cutoff` (unix seconds) and
 // returns how many went. Callers loop in batches, yielding between them, so
 // a large backlog never blocks the event loop in one long statement.
+// NIP-09 deletions are exempt from retention: the kind-5 event is the relay's
+// record that an event was deleted (LocaPeer replays it to devices that were
+// offline), so pruning it would let the deleted event be republished once its
+// row was gone.
 const deleteOldEventsBatch = db.prepare(`
-  DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at < ? LIMIT ?)
+  DELETE FROM events WHERE id IN (
+    SELECT id FROM events WHERE created_at < ? AND kind != ${DELETION_KIND} LIMIT ?
+  )
 `);
 
 export function pruneOldEventsBatch(cutoff: number, limit: number): number {

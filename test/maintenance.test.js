@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const Database = require('better-sqlite3');
 
 const { TMP_DIR, makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
@@ -158,6 +158,65 @@ test('retention prunes a large backlog on an old database without blocking the r
   assert.equal(orphanTags, 0, 'expected tags to be removed with their events');
   assert.ok(hasIndex, 'expected the event_id index to be added to an existing database');
   client.ws.close();
+});
+
+test('retention keeps kind-5 deletions so a deleted event cannot come back', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `deletion-retention-${process.pid}-${Date.now()}.db`);
+
+  const priv = randomBytes(32);
+  const old = Math.floor(Date.now() / 1000) - 60 * 86400;
+  const target = makeEvent({ priv, createdAt: old, content: 'deleted note' });
+  const filler = makeEvent({ priv, createdAt: old, content: 'ordinary old note' });
+  const deletion = makeEvent({ priv, kind: 5, createdAt: old, tags: [['e', target.id]] });
+
+  // Seed through the relay's own storage layer, applying the deletion, then run
+  // retention's prune exactly as the relay's hourly pass does.
+  const script = `
+    const db = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'db.js'))});
+    const target = ${JSON.stringify(target)};
+    const filler = ${JSON.stringify(filler)};
+    const deletion = ${JSON.stringify(deletion)};
+    db.saveEvent(target);
+    db.saveEvent(filler);
+    db.saveEvent(deletion);
+    db.applyDeletion(deletion);
+    const pruned = db.pruneOldEventsBatch(${Math.floor(Date.now() / 1000) - 30 * 86400}, 500);
+    console.log(JSON.stringify({
+      pruned,
+      targetLeft: db.eventExists(target.id),
+      fillerLeft: db.eventExists(filler.id),
+      deletionLeft: db.eventExists(deletion.id),
+    }));
+  `;
+  const child = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, DB_PATH: dbPath },
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(child.status, 0, child.stderr || 'prune helper failed');
+  const result = JSON.parse(child.stdout.trim().split('\n').pop());
+
+  assert.equal(result.pruned, 1, 'expected retention to prune only the ordinary old event');
+  assert.equal(result.fillerLeft, false, 'the ordinary old event should be pruned');
+  assert.equal(result.targetLeft, false, 'the deleted event should already be gone');
+  assert.equal(result.deletionLeft, true, 'the kind-5 deletion must outlive the retention window');
+
+  // With the tombstone intact, the deleted event is still refused after a
+  // restart that would have pruned it away.
+  const relay = await startRelay({ RETENTION_DAYS: '30' }, { dbPath });
+  t.after(() => relay.kill());
+  const client = await connect();
+  client.ws.send(JSON.stringify(['EVENT', target]));
+  assert.equal(
+    await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === target.id)),
+    true,
+    'expected an OK response'
+  );
+  const ack = client.messages.find((m) => m[0] === 'OK' && m[1] === target.id);
+  client.ws.close();
+  assert.equal(ack[2], false, 'a deleted event must not be accepted again');
+  assert.match(ack[3], /blocked: event was deleted/);
 });
 
 // ---------------------------------------------------------------------------

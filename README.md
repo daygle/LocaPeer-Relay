@@ -256,7 +256,10 @@ npm start         # or restart your service (systemd, pm2, etc.)
 Retention deletes events in batches, and the space they used is reclaimed
 automatically: the relay checkpoints the write-ahead log and frees deleted
 pages in small batches every hour, and again right after a retention prune, so
-neither the WAL nor the database file keeps growing with deleted data. The
+neither the WAL nor the database file keeps growing with deleted data. Kind-5
+deletion events are kept regardless of `RETENTION_DAYS`, so a deleted event
+stays deleted and cannot be republished after its tombstone would otherwise
+have aged out. The
 admin panel shows the free page count and the bytes reclaimed since startup,
 and `/metrics` exposes `relay_db_free_pages`, `relay_db_free_bytes` and
 `relay_db_reclaimed_bytes_total`.
