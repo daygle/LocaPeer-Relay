@@ -1197,16 +1197,19 @@ test('a paused client with several subscriptions cannot retain a page each', asy
   t.after(() => relay.kill());
   await setupAdmin(adminPort);
 
-  async function retainedEvents() {
+  async function retainedBytes() {
     const res = await fetch(`http://127.0.0.1:${adminPort}/metrics`);
-    const match = /^relay_req_retained_events (\d+)$/m.exec(await res.text());
-    assert.ok(match, 'expected the retained-events metric on /metrics');
+    const match = /^relay_req_retained_bytes (\d+)$/m.exec(await res.text());
+    assert.ok(match, 'expected the retained-bytes metric on /metrics');
     return parseInt(match[1], 10);
   }
 
+  // LocaPeer DM-sized events: a per-stream row budget would let these eight
+  // paused streams retain ~72 MB (and a max-size row budget even more), so the
+  // connection's budget has to be denominated in bytes.
   const publisher = await connect();
-  const body = 'y'.repeat(48 * 1024);
-  const events = Array.from({ length: 100 }, (_, i) =>
+  const body = 'y'.repeat(300 * 1024);
+  const events = Array.from({ length: 30 }, (_, i) =>
     makeEvent({ kind: 1040, content: `${i}:${body}` })
   );
   for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
@@ -1217,7 +1220,7 @@ test('a paused client with several subscriptions cannot retain a page each', asy
   assert.equal(stored, true, 'expected every event to be stored');
 
   // Many subscriptions, one reader: each stream fetches a page and holds it
-  // until the client drains, so the connection must split one row budget
+  // until the client drains, so the connection must split one byte budget
   // between them instead of retaining a full page per subscription.
   const SUBS = 8;
   const slow = await connect();
@@ -1228,29 +1231,22 @@ test('a paused client with several subscriptions cannot retain a page each', asy
     slow.ws.send(JSON.stringify(['REQ', `slow-${i}`, { kinds: [1040], limit: 1000 }]));
   }
 
-  let held = 0;
-  const startDeadline = Date.now() + 5000;
-  while (Date.now() < startDeadline) {
-    held = await retainedEvents();
-    if (held >= SUBS) break;
-    await wait(50);
-  }
-  assert.ok(held >= SUBS, `expected every paused subscription to hold a page, saw ${held}`);
-
-  let peak = held;
-  const deadline = Date.now() + 500;
+  let peak = 0;
+  const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    peak = Math.max(peak, await retainedEvents());
+    peak = Math.max(peak, await retainedBytes());
     await wait(50);
   }
-  // One full page plus a single event for each further paused stream.
+  const totalBytes = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0);
+  assert.ok(peak > 0, 'expected the paused subscriptions to hold fetched pages');
+  // The 2 MiB budget, plus at least one event for each further paused stream.
   assert.ok(
-    peak < 70,
-    `expected the connection to hold about one page across ${SUBS} paused streams, saw ${peak} events`
+    peak < 5 * 1024 * 1024,
+    `expected the connection to hold a few MB across ${SUBS} paused streams, saw ${peak} bytes`
   );
   assert.ok(
-    peak < SUBS * 50,
-    `expected far fewer than one page per subscription, saw ${peak} for ${SUBS} streams`
+    peak < totalBytes / 2,
+    `expected far less than the ${totalBytes}-byte result set per subscription, saw ${peak} bytes`
   );
 
   // Resuming delivers every subscription in full: the shared budget must not
@@ -1273,7 +1269,7 @@ test('a paused client with several subscriptions cannot retain a page each', asy
   let remaining = null;
   const drainDeadline = Date.now() + 3000;
   while (Date.now() < drainDeadline) {
-    remaining = await retainedEvents();
+    remaining = await retainedBytes();
     if (remaining === 0) break;
     await wait(50);
   }

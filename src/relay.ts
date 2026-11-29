@@ -37,11 +37,16 @@ const SEND_DRAIN_TIMEOUT_MS = 30_000;
 // connection queued past this is a dead reader, not a slow one.
 const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
 
-// Events one connection may be holding in fetched-but-unsent pages across all
+// Bytes one connection may be holding in fetched-but-unsent pages across all
 // of its subscriptions. A single stream may buffer a full page; a connection
 // with several streams waiting on a paused client splits this budget between
-// them, so 20 paused subscriptions cannot each retain 50 large events.
-const REQ_RETAINED_ROWS_PER_CONNECTION = 50;
+// them, so 20 paused subscriptions cannot each retain 50 large events. The
+// budget is in bytes rather than rows because a row of a LocaPeer DM can be
+// 512 KB, which would make a row budget of 50 hold ~25 MB per connection.
+const REQ_RETAINED_BYTES_PER_CONNECTION = 2 * 1024 * 1024;
+// Rough per-event wire overhead (JSON framing, id, signature, tags separators)
+// added to the content length when estimating how much a page will hold.
+const FRAME_OVERHEAD_BYTES = 256;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
 // periodically. Expired rows (crashed processes) are purged on the next
@@ -91,11 +96,13 @@ function runRetention(days: number): void {
 interface Client {
   ws: WebSocket;
   subs: Map<string, Subscription>;
-  // Streams currently delivering a stored result set on this connection, and
-  // the events they hold in fetched-but-unsent pages (bounded by
-  // REQ_RETAINED_ROWS_PER_CONNECTION).
+  // Streams currently delivering a stored result set on this connection, the
+  // bytes they hold in fetched-but-unsent pages (bounded by
+  // REQ_RETAINED_BYTES_PER_CONNECTION), and an estimate of the per-event size
+  // used to size the next page before it is fetched.
   streams: number;
-  retainedRows: number;
+  retainedBytes: number;
+  bytesPerEvent: number;
   ip: string;
   tokens: number;
   lastRefill: number;
@@ -305,12 +312,24 @@ function sendAndFlush(ws: WebSocket, msg: unknown[]): Promise<boolean> {
   });
 }
 
-// How many events this connection may fetch for one page right now: the rows it
-// is not already holding, split between its live streams.
+// Approximate serialized size of one stored event, used for both the page-size
+// estimate and the retained-bytes accounting.
+function eventBytes(event: NostrEvent): number {
+  let tags = 0;
+  for (const tag of event.tags) {
+    for (const part of tag) tags += part.length;
+  }
+  return Buffer.byteLength(event.content) + tags + FRAME_OVERHEAD_BYTES;
+}
+
+// How many events this connection may fetch for one page right now: what is
+// left of its byte budget, split between its live streams and divided by the
+// estimated event size. At least one event so a stream always makes progress.
 function streamPageSize(client: Client): number {
   const streams = Math.max(1, client.streams);
-  const available = REQ_RETAINED_ROWS_PER_CONNECTION - client.retainedRows;
-  return Math.max(1, Math.min(REQ_PAGE_SIZE, Math.floor(available / streams)));
+  const available = REQ_RETAINED_BYTES_PER_CONNECTION - client.retainedBytes;
+  const perEvent = Math.max(1, client.bytesPerEvent);
+  return Math.max(1, Math.min(REQ_PAGE_SIZE, Math.floor(available / streams / perEvent)));
 }
 
 function dropSlowConsumer(client: Client, sub: Subscription): void {
@@ -348,10 +367,15 @@ async function streamStoredEvents(
       if (next.done) break;
 
       const page = next.value;
-      let held = page.length;
-      client.retainedRows += held;
+      const sizes = page.map(eventBytes);
+      const pageBytes = sizes.reduce((total, size) => total + size, 0);
+      // Learn the real event size so the next page is sized from data, and the
+      // first page of a later stream is not sized from the initial guess.
+      client.bytesPerEvent = Math.max(1, Math.round(pageBytes / page.length));
+      let held = pageBytes;
+      client.retainedBytes += held;
       try {
-        for (const event of page) {
+        for (let i = 0; i < page.length; i++) {
           if (client.subs.get(sub.id) !== sub) return;
           if (
             client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
@@ -360,13 +384,13 @@ async function streamStoredEvents(
             dropSlowConsumer(client, sub);
             return;
           }
-          if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, event]))) return;
-          held -= 1;
-          client.retainedRows -= 1;
+          if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, page[i]]))) return;
+          held -= sizes[i];
+          client.retainedBytes -= sizes[i];
         }
       } finally {
         // Anything still unsent when the stream stopped is released here.
-        client.retainedRows -= held;
+        client.retainedBytes -= held;
       }
     }
     send(client.ws, ['EOSE', sub.id]);
@@ -709,7 +733,10 @@ export function createRelay(port: number): http.Server {
       subs: new Map(),
       ip,
       streams: 0,
-      retainedRows: 0,
+      retainedBytes: 0,
+      // Start pessimistic: the first page is sized as if every event were the
+      // largest the relay accepts, then corrected from the real page payload.
+      bytesPerEvent: settings.getInt('MAX_EVENT_SIZE'),
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
       violations: 0,
@@ -773,11 +800,11 @@ export function getMaxConnectionsSeen(): number {
   return maxConnectionsSeen;
 }
 
-// Stored events currently held in fetched-but-unsent REQ pages across all
-// connections. Exposed through /metrics to make the retention bound visible.
-export function getRetainedReqEvents(): number {
+// Bytes of stored events currently held in fetched-but-unsent REQ pages across
+// all connections. Exposed through /metrics to make the retention bound visible.
+export function getRetainedReqBytes(): number {
   let total = 0;
-  for (const client of clients) total += client.retainedRows;
+  for (const client of clients) total += client.retainedBytes;
   return total;
 }
 
