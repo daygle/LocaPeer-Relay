@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes } from 'crypto';
-import { saveEvent, iterateEventPages, REQ_PAGE_SIZE, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -44,9 +44,6 @@ const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
 // budget is in bytes rather than rows because a row of a LocaPeer DM can be
 // 512 KB, which would make a row budget of 50 hold ~25 MB per connection.
 const REQ_RETAINED_BYTES_PER_CONNECTION = 2 * 1024 * 1024;
-// Rough per-event wire overhead (JSON framing, id, signature, tags separators)
-// added to the content length when estimating how much a page will hold.
-const FRAME_OVERHEAD_BYTES = 256;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
 // periodically. Expired rows (crashed processes) are purged on the next
@@ -96,13 +93,11 @@ function runRetention(days: number): void {
 interface Client {
   ws: WebSocket;
   subs: Map<string, Subscription>;
-  // Streams currently delivering a stored result set on this connection, the
-  // bytes they hold in fetched-but-unsent pages (bounded by
-  // REQ_RETAINED_BYTES_PER_CONNECTION), and an estimate of the per-event size
-  // used to size the next page before it is fetched.
+  // Streams currently delivering a stored result set on this connection, and
+  // the bytes they hold in fetched-but-unsent pages (bounded by
+  // REQ_RETAINED_BYTES_PER_CONNECTION).
   streams: number;
   retainedBytes: number;
-  bytesPerEvent: number;
   ip: string;
   tokens: number;
   lastRefill: number;
@@ -312,24 +307,14 @@ function sendAndFlush(ws: WebSocket, msg: unknown[]): Promise<boolean> {
   });
 }
 
-// Approximate serialized size of one stored event, used for both the page-size
-// estimate and the retained-bytes accounting.
-function eventBytes(event: NostrEvent): number {
-  let tags = 0;
-  for (const tag of event.tags) {
-    for (const part of tag) tags += part.length;
-  }
-  return Buffer.byteLength(event.content) + tags + FRAME_OVERHEAD_BYTES;
-}
-
-// How many events this connection may fetch for one page right now: what is
-// left of its byte budget, split between its live streams and divided by the
-// estimated event size. At least one event so a stream always makes progress.
-function streamPageSize(client: Client): number {
+// Bytes this connection may fetch for one page right now: what is left of its
+// budget, split between its live streams. The paged reader fits the page to it
+// by measuring each candidate row, so a page cannot overshoot by holding 50
+// events that happen to be larger than the previous page's average.
+function streamPageBudget(client: Client): number {
   const streams = Math.max(1, client.streams);
   const available = REQ_RETAINED_BYTES_PER_CONNECTION - client.retainedBytes;
-  const perEvent = Math.max(1, client.bytesPerEvent);
-  return Math.max(1, Math.min(REQ_PAGE_SIZE, Math.floor(available / streams / perEvent)));
+  return Math.max(1, Math.floor(available / streams));
 }
 
 function dropSlowConsumer(client: Client, sub: Subscription): void {
@@ -369,9 +354,6 @@ async function streamStoredEvents(
       const page = next.value;
       const sizes = page.map(eventBytes);
       const pageBytes = sizes.reduce((total, size) => total + size, 0);
-      // Learn the real event size so the next page is sized from data, and the
-      // first page of a later stream is not sized from the initial guess.
-      client.bytesPerEvent = Math.max(1, Math.round(pageBytes / page.length));
       let held = pageBytes;
       client.retainedBytes += held;
       try {
@@ -447,7 +429,7 @@ function handleReq(client: Client, data: unknown[]): void {
   // client drains, so the process stays responsive to CLOSE, to EVENTs on other
   // connections, and to the admin panel while a large result set is delivered.
   // The page size is chosen per page from what the connection can still hold.
-  void streamStoredEvents(client, sub, iterateEventPages(filters, () => streamPageSize(client)));
+  void streamStoredEvents(client, sub, iterateEventPages(filters, () => streamPageBudget(client)));
 }
 
 function handleClose(client: Client, data: unknown[]): void {
@@ -734,9 +716,6 @@ export function createRelay(port: number): http.Server {
       ip,
       streams: 0,
       retainedBytes: 0,
-      // Start pessimistic: the first page is sized as if every event were the
-      // largest the relay accepts, then corrected from the real page payload.
-      bytesPerEvent: settings.getInt('MAX_EVENT_SIZE'),
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
       violations: 0,

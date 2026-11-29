@@ -155,9 +155,9 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
 // stores images and files inline (~310 KB per kind-1040 event), so the
 // 1000-event catch-up cap is ~300 MB of bodies: fetching it a page at a time
 // keeps the relay's memory bounded while the client drains, instead of building
-// the whole array (and then the whole socket queue) up front. The caller picks
-// the actual size per page (see `pageSize` below), because a connection with
-// several paused subscriptions must split its budget between them.
+// the whole array (and then the whole socket queue) up front. Within that row
+// ceiling the caller's byte budget decides the page (see `pageBudget`), because
+// a connection with several paused subscriptions must split it between them.
 //
 // Each page is fetched with `.all()` and its statement closed before the page is
 // streamed, because better-sqlite3 rejects writes while a cursor is open on the
@@ -165,15 +165,33 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
 // on other connections while this one is still streaming.
 export const REQ_PAGE_SIZE = 50;
 
+// Per-event wire overhead (JSON framing, id, signature, tag separators) added
+// to an event's content and tags when measuring how much a page will hold.
+const FRAME_OVERHEAD_BYTES = 256;
+
+// Serialized size of a stored event, used for the relay's retained-byte
+// accounting. The paged reader below estimates the same quantity in SQL.
+export function eventBytes(event: NostrEvent): number {
+  let tags = 0;
+  for (const tag of event.tags) {
+    for (const part of tag) tags += part.length;
+  }
+  return Buffer.byteLength(event.content) + tags + FRAME_OVERHEAD_BYTES;
+}
+
 // Stream a REQ result set page by page, newest first. Each filter keeps its own
 // `limit`, and the global MAX_QUERY_LIMIT cap still applies across the union.
 // Pages are read with a (created_at, id) keyset cursor so events sharing a
-// timestamp are neither skipped nor repeated between pages. `pageSize` is
-// consulted before every page, so the caller can shrink pages as a connection
-// accumulates streams that are waiting on a slow client.
+// timestamp are neither skipped nor repeated between pages.
+//
+// `pageBudget` is consulted before every page and returns the bytes the caller
+// can still retain. A page is selected by size rather than by an estimate: the
+// scan reads only ids and sizes, takes the longest run of rows that fits the
+// budget, and hydrates just those. That way a mixed filter cannot hand back 50
+// huge events because the previous page happened to be small.
 export function* iterateEventPages(
   filters: Filter[],
-  pageSize: () => number
+  pageBudget: () => number
 ): Generator<NostrEvent[]> {
   const seen = new Set<string>();
 
@@ -231,19 +249,46 @@ export function* iterateEventPages(
       }
 
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-      const sql = `SELECT e.* FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
-      const size = Math.min(REQ_PAGE_SIZE, limit - fetched, Math.max(1, pageSize()));
-      const params = [...joinParams, ...whereParams, size];
-
-      const rows = prepare(sql).all(...params) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
+      const sql = `SELECT e.id, e.created_at, length(CAST(e.content AS BLOB)) AS content_bytes, length(e.tags) AS tag_bytes
+        FROM events e ${tagJoins.join(' ')} ${where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
+      const params = [...joinParams, ...whereParams, Math.min(REQ_PAGE_SIZE, limit - fetched)];
+      const rows = prepare(sql).all(...params) as {
+        id: string;
+        created_at: number;
+        content_bytes: number;
+        tag_bytes: number;
+      }[];
       if (!rows.length) break;
-      const page: NostrEvent[] = [];
+
+      // Pick a prefix of the scan that fits the caller's byte budget, skipping
+      // rows another filter already returned. At least one row always goes in,
+      // so a single event larger than the remaining budget still makes progress.
+      const budget = Math.max(1, Math.floor(pageBudget()));
+      const picked: string[] = [];
+      let used = 0;
       for (const row of rows) {
+        if (seen.has(row.id)) continue;
+        const size = row.content_bytes + row.tag_bytes + FRAME_OVERHEAD_BYTES;
+        if (picked.length > 0 && used + size > budget) break;
+        picked.push(row.id);
+        used += size;
         fetched += 1;
         cursor = { createdAt: row.created_at, id: row.id };
-        if (seen.has(row.id)) continue;
-        seen.add(row.id);
-        page.push({ ...row, tags: JSON.parse(row.tags) });
+      }
+      if (!picked.length) continue;
+
+      const hydrated = prepare(
+        `SELECT * FROM events WHERE id IN (${picked.map(() => '?').join(',')})`
+      ).all(...picked) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
+      const byId = new Map(hydrated.map((row) => [row.id, row]));
+
+      const page: NostrEvent[] = [];
+      for (const id of picked) {
+        const row = byId.get(id);
+        if (!row) continue; // deleted by a NIP-09 event between the two reads
+        const event = { ...row, tags: JSON.parse(row.tags) };
+        seen.add(id);
+        page.push(event);
         if (seen.size >= MAX_QUERY_LIMIT) break;
       }
       if (page.length) yield page;
