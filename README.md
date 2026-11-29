@@ -173,7 +173,8 @@ cleaned up after each run.
 ## Prometheus metrics
 
 The admin server exposes a Prometheus-compatible metrics endpoint at
-`GET /metrics` (unauthenticated, LAN-only). It returns the following gauges:
+`GET /metrics` (unauthenticated, LAN-only). It returns the following gauges
+and counters:
 
 - `relay_connections` - current active WebSocket connections
 - `relay_connections_seen_max` - peak connections since startup
@@ -185,6 +186,11 @@ The admin server exposes a Prometheus-compatible metrics endpoint at
   fetched-but-unsent REQ pages; bounded per connection and split between its
   paused subscriptions
 - `relay_db_size_bytes` - database file size
+- `relay_db_free_pages` - free pages in the database file that maintenance can
+  return to the filesystem
+- `relay_db_free_bytes` - bytes held in those free pages
+- `relay_db_reclaimed_bytes_total` - bytes returned to the filesystem by
+  maintenance since startup
 - `relay_uptime_seconds` - relay uptime
 
 Example Prometheus scrape config:
@@ -236,6 +242,21 @@ npm start         # or restart your service (systemd, pm2, etc.)
 > update. Events already stored from a previous version are not re-validated.
 
 ## Maintenance
+
+### Database size
+
+Retention deletes events in batches, and the space they used is reclaimed
+automatically: the relay checkpoints the write-ahead log and frees deleted
+pages in small batches every hour, and again right after a retention prune, so
+neither the WAL nor the database file keeps growing with deleted data. The
+admin panel shows the free page count and the bytes reclaimed since startup,
+and `/metrics` exposes `relay_db_free_pages`, `relay_db_free_bytes` and
+`relay_db_reclaimed_bytes_total`.
+
+Databases created by older versions are converted to incremental auto-vacuum
+on the first start after updating. That conversion needs one `VACUUM`, which
+can take a while on a large database; it runs before the relay accepts
+connections, and later starts reclaim space incrementally.
 
 ### Backing up the database
 

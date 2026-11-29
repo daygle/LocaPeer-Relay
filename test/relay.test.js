@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomBytes } = require('node:crypto');
@@ -1768,4 +1768,132 @@ test('retention prunes a large backlog on an old database without blocking the r
   assert.equal(orphanTags, 0, 'expected tags to be removed with their events');
   assert.ok(hasIndex, 'expected the event_id index to be added to an existing database');
   client.ws.close();
+});
+
+// ---------------------------------------------------------------------------
+// Database maintenance
+// ---------------------------------------------------------------------------
+
+test('startup maintenance reclaims free pages from an old database and reports them', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `vacuum-${process.pid}-${Date.now()}.db`);
+
+  // A database created by an older version: auto-vacuum off, with lots of
+  // space left behind by deleted rows.
+  const pre = new Database(dbPath);
+  pre.exec('CREATE TABLE old_blobs (id INTEGER PRIMARY KEY, payload BLOB)');
+  const ins = pre.prepare('INSERT INTO old_blobs (payload) VALUES (?)');
+  pre.transaction(() => {
+    for (let i = 0; i < 600; i++) ins.run(Buffer.alloc(8192, i % 256));
+  })();
+  pre.prepare('DELETE FROM old_blobs WHERE id > 100').run();
+  const freeBefore = pre.pragma('freelist_count', { simple: true });
+  assert.ok(freeBefore > 100, `expected free pages in the old database, got ${freeBefore}`);
+  pre.close();
+  const sizeBefore = fs.statSync(dbPath).size;
+
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) }, { dbPath });
+  t.after(() => relay.kill());
+
+  let metrics = '';
+  const deadline = Date.now() + 5000;
+  while (!metrics && Date.now() < deadline) {
+    try {
+      metrics = await (await fetch(`http://127.0.0.1:${adminPort}/metrics`)).text();
+    } catch {
+      await wait(50);
+    }
+  }
+  assert.ok(metrics, 'expected the metrics endpoint to answer');
+  const metric = (name) => Number(metrics.match(new RegExp(`^${name} (\\d+)$`, 'm'))?.[1]);
+
+  assert.equal(metric('relay_db_free_pages'), 0, 'startup should have reclaimed every free page');
+  assert.ok(metric('relay_db_reclaimed_bytes_total') > 0, 'expected reclaimed bytes to be reported');
+  assert.ok(metric('relay_db_size_bytes') < sizeBefore, 'database file should be smaller after reclamation');
+
+  // The conversion must keep the remaining rows and leave the database able to
+  // reclaim incrementally from then on.
+  const check = new Database(dbPath, { readonly: true });
+  assert.equal(check.prepare('SELECT COUNT(*) AS n FROM old_blobs').get().n, 100);
+  assert.equal(check.pragma('auto_vacuum', { simple: true }), 2);
+  check.close();
+});
+
+test('incremental maintenance reclaims pruned pages without a full vacuum', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `incremental-${process.pid}-${Date.now()}.db`);
+  t.after(() => {
+    for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  });
+
+  // Another test already loads dist/db.js into this process with the default
+  // DB_PATH, so run this in a child where the path can be ours.
+  const script = `
+    const fs = require('fs');
+    const { createHash } = require('crypto');
+    const db = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'db.js'))});
+    const old = Math.floor(Date.now() / 1000) - 60 * 86400;
+    for (let i = 0; i < 400; i++) {
+      db.saveEvent({
+        id: createHash('sha256').update('maint' + i).digest('hex'),
+        pubkey: 'a'.repeat(64),
+        created_at: old,
+        kind: 1,
+        tags: [],
+        content: 'x'.repeat(16 * 1024),
+        sig: 'c'.repeat(128),
+      });
+    }
+    db.checkpointWal();
+    const sizeAfterInsert = fs.statSync(${JSON.stringify(dbPath)}).size;
+
+    // Drop the whole backlog the way retention does.
+    let deleted = 0;
+    for (;;) {
+      const n = db.pruneOldEventsBatch(Math.floor(Date.now() / 1000) - 30 * 86400, 100);
+      deleted += n;
+      if (n < 100) break;
+    }
+    const freed = db.getDbSpaceStats();
+
+    // Reclaim in batches, as the relay's maintenance pass does.
+    let remaining = freed.freePages;
+    let reclaimedPages = 0;
+    for (let i = 0; i < 100 && remaining > 0; i++) {
+      const result = db.reclaimFreePages(100);
+      reclaimedPages += result.reclaimedPages;
+      remaining = result.remainingPages;
+    }
+    db.checkpointWal();
+    console.log(JSON.stringify({
+      deleted,
+      freeBefore: freed.freePages,
+      remaining,
+      reclaimedPages,
+      reclaimedBytes: db.getReclaimedBytes(),
+      sizeAfterInsert,
+      sizeAfter: fs.statSync(${JSON.stringify(dbPath)}).size,
+    }));
+  `;
+  const child = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, DB_PATH: dbPath },
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  assert.equal(child.status, 0, child.stderr || 'maintenance child failed');
+  const result = JSON.parse(child.stdout.trim());
+
+  assert.equal(result.deleted, 400, 'expected the whole backlog to be pruned');
+  assert.ok(result.freeBefore > 100, `expected free pages after pruning, got ${result.freeBefore}`);
+  assert.equal(result.remaining, 0, 'expected every free page to be reclaimed');
+  assert.ok(result.reclaimedPages > 100, `expected batches to reclaim pages, got ${result.reclaimedPages}`);
+  assert.ok(result.reclaimedBytes > 0, 'expected reclaimed bytes to be reported');
+  assert.ok(result.sizeAfter < result.sizeAfterInsert, 'the file should shrink after pruning and reclamation');
 });

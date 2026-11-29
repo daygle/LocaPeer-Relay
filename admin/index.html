@@ -377,6 +377,8 @@ function renderStats(s) {
     ['Uptime', fmtUptime(s.uptimeSeconds)],
     ['Tunnel', tunnelHtml],
     ['Banned IPs', s.bansActive ?? 0],
+    ['Free pages', s.dbFreePages ?? 0],
+    ['Space reclaimed', fmtBytes(s.dbReclaimedBytes ?? 0)],
   ].map(([k, v], i) =>
     '<div class="card"><div class="k">' + k + '</div><div class="v"' + (i === 4 ? ' id="stat-uptime"' : '') + '>' + v + '</div></div>'
   ).join('');

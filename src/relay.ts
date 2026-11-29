@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, pruneOldEventsBatch, checkpointWal, reclaimFreePages, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -67,6 +67,15 @@ let lastRetentionCheck = 0;
 const RETENTION_BATCH_SIZE = 500;
 let retentionRunning = false;
 
+// Space from pruned events is returned to the filesystem by incremental
+// auto-vacuum: a bounded number of pages per statement, with control handed
+// back to the event loop between batches, instead of one long blocking VACUUM.
+const MAINTENANCE_INTERVAL_MS = 60 * 60_000; // check hourly
+const VACUUM_PAGES_PER_BATCH = 1000;
+const VACUUM_PAGES_PER_RUN = 50_000; // ~200 MB per run at 4 KiB pages
+let lastMaintenanceCheck = 0;
+let maintenanceRunning = false;
+
 // Stored event sizes for rows written before the size column existed are filled
 // in after startup, in batches, so an upgraded database serves traffic while the
 // backlog is converted.
@@ -113,6 +122,9 @@ function runRetention(days: number): void {
       if (total > 0) {
         log(`[retention] pruned ${total} events older than ${days}d`);
         relayEvents.emit('stats');
+        // Hand the freed space back to the filesystem now rather than waiting
+        // for the hourly maintenance pass.
+        runMaintenance();
       }
     } catch (err) {
       error('[!] retention prune error:', err);
@@ -120,6 +132,43 @@ function runRetention(days: number): void {
     retentionRunning = false;
   };
   step();
+}
+
+// Checkpoint the WAL and reclaim free pages left by deletes. Runs after a
+// retention prune and hourly; each batch is one short statement, so the relay
+// keeps serving traffic between batches.
+function runMaintenance(): void {
+  if (maintenanceRunning) return;
+  maintenanceRunning = true;
+  let reclaimed = 0;
+  const step = (): void => {
+    let more = false;
+    try {
+      const result = reclaimFreePages(VACUUM_PAGES_PER_BATCH);
+      reclaimed += result.reclaimedPages;
+      more = result.reclaimedPages > 0
+        && result.remainingPages > 0
+        && reclaimed < VACUUM_PAGES_PER_RUN;
+    } catch (err) {
+      error('[!] database maintenance error:', err);
+    }
+    if (more) {
+      setImmediate(step);
+      return;
+    }
+    // Fold the WAL (including the pages just freed) back into the file.
+    try {
+      checkpointWal();
+    } catch (err) {
+      error('[!] wal checkpoint error:', err);
+    }
+    if (reclaimed > 0) {
+      log(`[maintenance] reclaimed ${reclaimed} free pages`);
+      relayEvents.emit('stats');
+    }
+    maintenanceRunning = false;
+  };
+  setImmediate(step);
 }
 
 interface Client {
@@ -624,6 +673,11 @@ export function createRelay(port: number): http.Server {
       lastRetentionCheck = now;
       const days = settings.getInt('RETENTION_DAYS');
       if (days > 0) runRetention(days);
+    }
+    // Reclaim space freed by deletes and fold the WAL back into the file.
+    if (now - lastMaintenanceCheck >= MAINTENANCE_INTERVAL_MS) {
+      lastMaintenanceCheck = now;
+      runMaintenance();
     }
     for (const [client, token] of clientLeases) {
       if (client.ws.readyState === WebSocket.OPEN) {

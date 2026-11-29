@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
-import { countEvents, getDbSizeBytes, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
+import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
 import { getActiveConnections, getMaxConnectionsSeen, getConnectionsPerIp, getBufferedSendBytes, getRetainedReqBytes, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, verifyAdmin } from './auth';
 import { log, error } from './log';
@@ -225,6 +225,7 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function getStats(): Record<string, unknown> {
+  const dbSpace = getDbSpaceStats();
   return {
     version: getVersion(),
     startedAt: STARTED_AT,
@@ -233,6 +234,9 @@ function getStats(): Record<string, unknown> {
     connectionsPerIp: getConnectionsPerIp(),
     events: countEvents(),
     dbSizeBytes: getDbSizeBytes(),
+    dbFreePages: dbSpace.freePages,
+    dbFreeBytes: dbSpace.freeBytes,
+    dbReclaimedBytes: getReclaimedBytes(),
     uptimeSeconds: Math.floor((Date.now() - STARTED_AT) / 1000),
     tunnel: getTunnelStatus(),
     bansActive: countActiveBans(),
@@ -334,6 +338,18 @@ export function startAdminServer(): http.Server {
           '# HELP relay_db_size_bytes Database file size in bytes.',
           '# TYPE relay_db_size_bytes gauge',
           `relay_db_size_bytes ${stats.dbSizeBytes}`,
+          '',
+          '# HELP relay_db_free_pages Free pages in the database file that maintenance can return to the filesystem.',
+          '# TYPE relay_db_free_pages gauge',
+          `relay_db_free_pages ${stats.dbFreePages}`,
+          '',
+          '# HELP relay_db_free_bytes Bytes held in free database pages.',
+          '# TYPE relay_db_free_bytes gauge',
+          `relay_db_free_bytes ${stats.dbFreeBytes}`,
+          '',
+          '# HELP relay_db_reclaimed_bytes_total Bytes returned to the filesystem by maintenance since startup.',
+          '# TYPE relay_db_reclaimed_bytes_total counter',
+          `relay_db_reclaimed_bytes_total ${stats.dbReclaimedBytes}`,
           '',
           '# HELP relay_bans_active IP addresses currently banned.',
           '# TYPE relay_bans_active gauge',

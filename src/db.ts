@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { NostrEvent, Filter } from './types';
 import { isTagFilterKey } from './filter';
+import { error } from './log';
 
 export const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'relay.db');
 
@@ -15,6 +16,40 @@ db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
 db.pragma('foreign_keys = ON');
 db.pragma('busy_timeout = 5000');
+
+// Bytes returned to the filesystem by maintenance, reported in the admin panel
+// and /metrics.
+let reclaimedBytes = 0;
+
+export function getReclaimedBytes(): number {
+  return reclaimedBytes;
+}
+
+function logicalDbBytes(): number {
+  const pageSize = db.pragma('page_size', { simple: true }) as number;
+  const pageCount = db.pragma('page_count', { simple: true }) as number;
+  return pageSize * pageCount;
+}
+
+// Incremental auto-vacuum returns deleted pages to the filesystem a batch at a
+// time, so a retention prune can shrink the file without the long blocking
+// VACUUM a full auto-vacuum needs. It has to be enabled before any table is
+// created, which a new database accepts immediately; a database created by an
+// older version needs one VACUUM to convert. That conversion happens here,
+// before the relay starts accepting connections, so it never stalls traffic.
+if ((db.pragma('auto_vacuum', { simple: true }) as number) !== 2) {
+  const before = logicalDbBytes();
+  try {
+    db.pragma('auto_vacuum = INCREMENTAL');
+    db.exec('VACUUM');
+    // VACUUM writes through the WAL; fold it back so the truncation is on disk
+    // (and in the reported database size) right away.
+    checkpointWal();
+    reclaimedBytes += Math.max(0, before - logicalDbBytes());
+  } catch (err) {
+    error('[!] could not enable incremental auto-vacuum:', err);
+  }
+}
 
 // Per-event wire overhead (JSON framing, id, signature, tag separators) added
 // to an event's content and tags when measuring how much a page will hold.
@@ -582,6 +617,62 @@ export function getDbSizeBytes(): number {
   } catch {
     return 0;
   }
+}
+
+export interface DbSpaceStats {
+  pageSize: number;
+  pageCount: number;
+  freePages: number;
+  // Bytes held in free pages: what a VACUUM would return to the filesystem.
+  freeBytes: number;
+}
+
+export function getDbSpaceStats(): DbSpaceStats {
+  const pageSize = db.pragma('page_size', { simple: true }) as number;
+  const pageCount = db.pragma('page_count', { simple: true }) as number;
+  const freePages = db.pragma('freelist_count', { simple: true }) as number;
+  return { pageSize, pageCount, freePages, freeBytes: freePages * pageSize };
+}
+
+// Fold the write-ahead log back into the database file and truncate it, so
+// space freed by a prune shows up on disk instead of sitting in the WAL.
+// TRUNCATE waits for readers, so fail fast rather than stalling the event loop
+// for the connection's busy timeout; the next maintenance run retries.
+export function checkpointWal(): void {
+  const busyTimeout = db.pragma('busy_timeout', { simple: true }) as number;
+  db.pragma('busy_timeout = 0');
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    db.pragma(`busy_timeout = ${busyTimeout}`);
+  }
+}
+
+// Free at most `maxPages` pages, returning how many went and how many are
+// still reclaimable. Each call is one short statement, so the caller can
+// interleave batches with request handling instead of running a full VACUUM.
+export function reclaimFreePages(maxPages: number): { reclaimedPages: number; remainingPages: number } {
+  const freeBefore = db.pragma('freelist_count', { simple: true }) as number;
+  if (freeBefore === 0) return { reclaimedPages: 0, remainingPages: 0 };
+  // A database that has not been converted to incremental auto-vacuum cannot
+  // reclaim pages in place; the conversion happens when the relay opens it.
+  if ((db.pragma('auto_vacuum', { simple: true }) as number) !== 2) {
+    return { reclaimedPages: 0, remainingPages: freeBefore };
+  }
+  // Another relay process can hold the database; fail fast and retry on the
+  // next maintenance run instead of stalling the event loop on a busy lock.
+  const busyTimeout = db.pragma('busy_timeout', { simple: true }) as number;
+  db.pragma('busy_timeout = 0');
+  try {
+    db.pragma(`incremental_vacuum(${Math.min(maxPages, freeBefore)})`);
+  } finally {
+    db.pragma(`busy_timeout = ${busyTimeout}`);
+  }
+  const freeAfter = db.pragma('freelist_count', { simple: true }) as number;
+  const pageSize = db.pragma('page_size', { simple: true }) as number;
+  const reclaimedPages = Math.max(0, freeBefore - freeAfter);
+  reclaimedBytes += reclaimedPages * pageSize;
+  return { reclaimedPages, remainingPages: freeAfter };
 }
 
 // ---------------------------------------------------------------------------
