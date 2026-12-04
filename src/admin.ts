@@ -6,7 +6,7 @@ import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
-import { log, error } from './log';
+import { getRecentIssues, log, error } from './log';
 
 // The admin panel is meant to be reachable only from your internal network:
 // publish this port on the host (compose does this) and do NOT route it
@@ -376,6 +376,16 @@ export function startAdminServer(): http.Server {
 
       // Prometheus metrics endpoint - unauthenticated for scraping.
       if (req.method === 'GET' && pathname === '/metrics') {
+        if (settings.getInt('METRICS_ENABLED') !== 1) {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
+        const token = settings.getString('METRICS_TOKEN');
+        if (token && !safeEqual(req.headers.authorization ?? '', `Bearer ${token}`)) {
+          writeHead(res, 401, { 'WWW-Authenticate': 'Bearer' });
+          res.end('Unauthorized');
+          return;
+        }
         const stats = getStats();
         const lines = [
           '# HELP relay_connections Current active WebSocket connections.',
@@ -435,6 +445,10 @@ export function startAdminServer(): http.Server {
       // /metrics unless BANLIST_TOKEN is set, since firewalls fetching a URL
       // table generally can't send credentials.
       if (req.method === 'GET' && pathname === '/api/banlist.txt') {
+        if (settings.getInt('BANLIST_ENABLED') !== 1) {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
         const token = settings.getString('BANLIST_TOKEN');
         const given = new URL(req.url || '/', 'http://localhost').searchParams.get('token') ?? '';
         if (token && !safeEqual(given, token)) {
@@ -547,8 +561,14 @@ export function startAdminServer(): http.Server {
         sendJson(res, 200, {
           defs: SETTING_DEFS,
           values: settings.snapshot(),
+          sources: settings.sourceSnapshot(),
           tunnelEnvPath: settings.tunnelEnvPath,
         });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/logs') {
+        sendJson(res, 200, { issues: getRecentIssues() });
         return;
       }
 
@@ -560,14 +580,18 @@ export function startAdminServer(): http.Server {
 
       if (req.method === 'PUT' && pathname === '/api/settings') {
         const body = JSON.parse(await readBody(req)) as { values?: Record<string, unknown> };
-        const values = body.values ?? {};
+        const values = body?.values ?? {};
+        if (typeof values !== 'object' || Array.isArray(values)) {
+          sendJson(res, 400, { error: 'Settings must be an object' });
+          return;
+        }
         auditLog('settings_change', ip, JSON.stringify(redactSettings(values)));
         const errors = settings.setMany(values);
         if (Object.keys(errors).length > 0) {
           sendJson(res, 400, { errors });
           return;
         }
-        sendJson(res, 200, { values: settings.snapshot() });
+        sendJson(res, 200, { values: settings.snapshot(), sources: settings.sourceSnapshot() });
         return;
       }
 

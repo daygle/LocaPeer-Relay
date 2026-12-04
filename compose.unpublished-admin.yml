@@ -1,0 +1,4 @@
+services:
+  relay:
+    ports: !override
+      - "${RELAY_BIND_ADDRESS:+${RELAY_BIND_ADDRESS:-}:}${PORT:-7777}:7777"

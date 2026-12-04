@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
-import { DB_PATH, getSettingsRows, setSettingValue } from './db';
-import { error } from './log';
+import { isIP } from 'net';
+import { DB_PATH, deleteSettingValue, getSettingsRows, runInTransaction, setSettingValue } from './db';
+import { error, setLogPolicy } from './log';
 
 // Definitions of the settings surfaced in the admin panel. Each key doubles
 // as the environment variable name, so existing deployments keep working:
@@ -18,6 +19,7 @@ export interface SettingDef {
   help?: string;
   secret?: boolean;
   applyNote?: string;
+  format?: 'cidrs' | 'pubkeys' | 'relayUrl' | 'logLevel';
   // On/off setting: the panel renders a switch instead of a 1/0 number field.
   // The stored value is still "1"/"0", which is what kind 'int' validates.
   bool?: boolean;
@@ -269,6 +271,31 @@ export const SETTING_DEFS: SettingDef[] = [
     label: 'Relay Contact',
     help: 'Contact address (e.g. email, npub) returned in NIP-11. Optional.',
   },
+  { key: 'TRUSTED_PROXY_CIDRS', kind: 'string', default: '', group: 'Connections',
+    label: 'Trusted Proxy Addresses', format: 'cidrs',
+    help: 'Comma-separated proxy addresses or CIDRs. An empty list uses the existing private-address trust policy.' },
+  { key: 'BANLIST_ENABLED', kind: 'int', default: 1, min: 0, max: 1, bool: true,
+    group: 'Auto-Ban', label: 'Firewall Ban Feed', help: 'Allow downloading the plain-text firewall feed.' },
+  { key: 'METRICS_ENABLED', kind: 'int', default: 1, min: 0, max: 1, bool: true,
+    group: 'Monitoring', label: 'Prometheus Metrics' },
+  { key: 'METRICS_TOKEN', kind: 'string', default: '', secret: true,
+    group: 'Monitoring', label: 'Metrics Bearer Token',
+    help: 'Optional token for the Authorization: Bearer header on /metrics.' },
+  { key: 'LOG_LEVEL', kind: 'string', default: 'info', format: 'logLevel',
+    group: 'Logging', label: 'Log Level', help: 'Use info or error.' },
+  { key: 'LOG_REDACT_CLIENT_IPS', kind: 'int', default: 0, min: 0, max: 1, bool: true,
+    group: 'Logging', label: 'Redact Client IPs in Logs',
+    help: 'Hide client addresses in console logs. Admin bans and the audit database retain addresses.' },
+  { key: 'PRIVATE_RELAY_ENABLED', kind: 'int', default: 0, min: 0, max: 1, bool: true,
+    group: 'Private Relay', label: 'Require NIP-42 Authentication',
+    help: 'Require an authorized Nostr key for protocol reads and writes. Save the relay URL and keys before enabling.' },
+  { key: 'PRIVATE_RELAY_URL', kind: 'string', default: '', format: 'relayUrl',
+    group: 'Private Relay', label: 'Canonical WebSocket URL',
+    help: 'The public ws:// or wss:// URL clients use to authenticate, including any path.' },
+  { key: 'PRIVATE_RELAY_PUBKEYS', kind: 'string', default: '', format: 'pubkeys',
+    group: 'Private Relay', label: 'Allowed Nostr Public Keys',
+    help: 'Comma- or space-separated 64-character hexadecimal public keys.' },
+
 ];
 
 const DEFS_BY_KEY = new Map(SETTING_DEFS.map((d) => [d.key, d]));
@@ -277,28 +304,88 @@ const DEFS_BY_KEY = new Map(SETTING_DEFS.map((d) => [d.key, d]));
 // process sharing the database propagate here.
 const SETTINGS_RELOAD_INTERVAL_MS = 60_000;
 
+function normalize(def: SettingDef, raw: unknown): string {
+  if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error('Enter a value.');
+  const value = String(raw).trim();
+  if (def.kind === 'int') {
+    const number = Number(value);
+    if (!value || !Number.isInteger(number) || number < def.min! || number > def.max!) {
+      throw new Error(`Must be an integer between ${def.min} and ${def.max}`);
+    }
+    return String(number);
+  }
+  if (def.format === 'cidrs' && value) {
+    for (const entry of value.split(/[\s,]+/)) {
+      const [address, prefix, extra] = entry.split('/');
+      const version = isIP(address);
+      if (!version || extra !== undefined ||
+          (prefix !== undefined && (!/^\d+$/.test(prefix) || Number(prefix) > (version === 4 ? 32 : 128)))) {
+        throw new Error('Enter valid IP addresses or CIDRs.');
+      }
+    }
+  }
+  if (def.format === 'pubkeys' && value) {
+    const keys = value.toLowerCase().split(/[\s,]+/);
+    if (keys.some((key) => !/^[a-f0-9]{64}$/.test(key))) throw new Error('Enter hexadecimal Nostr public keys.');
+    return [...new Set(keys)].join(', ');
+  }
+  if (def.format === 'logLevel' && value !== 'info' && value !== 'error') throw new Error('Use info or error.');
+  if (def.format === 'relayUrl' && value) {
+    const url = parseRelayUrl(value);
+    if (!url) throw new Error('Enter a WebSocket URL without credentials, query, or fragment.');
+    return url;
+  }
+  return value;
+}
+
+export function parseRelayUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+type SettingSource = 'default' | 'environment' | 'saved';
+
 class Settings {
   private values = new Map<string, string>();
+  private sources = new Map<string, SettingSource>();
+  private baseline = new Map<string, string>();
+  private baselineSources = new Map<string, SettingSource>();
   readonly tunnelEnvPath: string;
   lastReload = 0;
 
   constructor() {
-    this.tunnelEnvPath =
-      process.env.TUNNEL_ENV_PATH || path.join(path.dirname(DB_PATH), 'tunnel.env');
-    // Seed from the environment (backwards compatible), then let the
-    // database override values that were changed through the admin panel.
+    this.tunnelEnvPath = process.env.TUNNEL_ENV_PATH || path.join(path.dirname(DB_PATH), 'tunnel.env');
     for (const def of SETTING_DEFS) {
+      this.baseline.set(def.key, String(def.default));
+      this.baselineSources.set(def.key, 'default');
       const env = process.env[def.key];
-      this.values.set(def.key, env !== undefined ? env : String(def.default));
+      if (env === undefined) continue;
+      try {
+        this.baseline.set(def.key, normalize(def, env));
+        this.baselineSources.set(def.key, 'environment');
+      } catch {
+        // Access policy must fail closed when its bootstrap configuration is invalid.
+        if (def.key.startsWith('PRIVATE_RELAY_') || def.key === 'TRUSTED_PROXY_CIDRS') {
+          throw new Error(`Invalid value for ${def.key}`);
+        }
+        error(`[!] ignoring invalid environment setting ${def.key}`);
+      }
     }
+    this.values = new Map(this.baseline);
+    this.sources = new Map(this.baselineSources);
     this.reloadFromDb();
+    if (this.getInt('PRIVATE_RELAY_ENABLED') && (!this.getString('PRIVATE_RELAY_URL') || !this.getString('PRIVATE_RELAY_PUBKEYS'))) {
+      throw new Error('Private relay requires a URL and at least one allowed public key');
+    }
   }
 
   getInt(key: string): number {
-    const def = DEFS_BY_KEY.get(key);
-    if (!def || def.kind !== 'int') return 0;
-    const n = Number(this.values.get(key));
-    return Number.isInteger(n) ? n : (def.default as number);
+    return Number(this.values.get(key) ?? 0);
   }
 
   getString(key: string): string {
@@ -306,65 +393,70 @@ class Settings {
   }
 
   snapshot(): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const def of SETTING_DEFS) {
-      out[def.key] = this.getString(def.key);
-    }
-    return out;
+    return Object.fromEntries(this.values);
   }
 
-  // Apply a partial update. Returns a map of field -> error message; an empty
-  // map means every value passed validation and was persisted.
-  setMany(patch: Record<string, unknown>): Record<string, string> {
-    const errors: Record<string, string> = {};
-    const normalized: Record<string, string> = {};
+  sourceSnapshot(): Record<string, SettingSource> {
+    return Object.fromEntries(this.sources);
+  }
 
+  setMany(patch: Record<string, unknown>): Record<string, string> {
+    const errors: Record<string, string> = Object.create(null);
+    const normalized = new Map<string, string | null>();
     for (const [key, raw] of Object.entries(patch)) {
       const def = DEFS_BY_KEY.get(key);
-      if (!def) {
-        errors[key] = 'Unknown setting';
-        continue;
-      }
-      const str = typeof raw === 'string' ? raw.trim() : String(raw);
-      if (def.kind === 'int') {
-        const n = Number(str);
-        if (
-          !Number.isInteger(n) ||
-          n < (def.min ?? 0) ||
-          n > (def.max ?? Number.MAX_SAFE_INTEGER)
-        ) {
-          errors[key] = `Must be an integer between ${def.min} and ${def.max}`;
-          continue;
-        }
-      }
-      normalized[key] = str;
-    }
-    if (Object.keys(errors).length > 0) return errors;
-
-    for (const [key, value] of Object.entries(normalized)) {
+      if (!def) { errors[key] = 'Unknown setting'; continue; }
       try {
-        setSettingValue(key, value);
+        normalized.set(key, raw === null ? null : normalize(def, raw));
       } catch (err) {
-        error(`[!] failed to persist setting ${key}:`, err);
-        errors[key] = 'Could not persist';
-        continue;
+        errors[key] = (err as Error).message;
       }
-      this.values.set(key, value);
     }
+    if (Object.keys(errors).length || !normalized.size) return errors;
 
-    if (Object.prototype.hasOwnProperty.call(patch, 'TUNNEL_TOKEN')) {
-      this.writeTunnelEnv();
+    try {
+      runInTransaction(() => {
+        const current = new Map(getSettingsRows());
+        const effective = (key: string) => normalized.has(key)
+          ? normalized.get(key) ?? this.baseline.get(key)
+          : current.get(key) ?? this.baseline.get(key);
+        if (effective('PRIVATE_RELAY_ENABLED') === '1' &&
+          (!effective('PRIVATE_RELAY_URL') || !effective('PRIVATE_RELAY_PUBKEYS'))) {
+          for (const key of normalized.keys()) errors[key] = 'Private relay requires a URL and at least one allowed public key.';
+          return;
+        }
+        for (const [key, value] of normalized) {
+          if (value === null) deleteSettingValue(key);
+          else setSettingValue(key, value);
+        }
+      });
+    } catch {
+      for (const key of normalized.keys()) errors[key] = 'Could not persist';
     }
+    if (Object.keys(errors).length) return errors;
+
+    this.reloadFromDb();
+    if (normalized.has('TUNNEL_TOKEN')) this.writeTunnelEnv();
     return errors;
   }
 
-  // Re-read the settings table so changes made by another relay process
-  // sharing the database show up here too.
   reloadFromDb(): void {
     try {
+      const values = new Map(this.baseline);
+      const sources = new Map(this.baselineSources);
       for (const [key, value] of getSettingsRows()) {
-        if (DEFS_BY_KEY.has(key)) this.values.set(key, value);
+        const def = DEFS_BY_KEY.get(key);
+        if (!def) continue;
+        try {
+          values.set(key, normalize(def, value));
+          sources.set(key, 'saved');
+        } catch {
+          error(`[!] ignoring invalid saved setting ${key}`);
+        }
       }
+      this.values = values;
+      this.sources = sources;
+      setLogPolicy(this.getString('LOG_LEVEL') === 'info', this.getInt('LOG_REDACT_CLIENT_IPS') === 1);
     } catch (err) {
       error('[!] settings reload error:', err);
     }

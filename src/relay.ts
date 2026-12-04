@@ -9,8 +9,8 @@ import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
 import { strike, isBanned, STRIKE } from './bans';
 import { NostrEvent, Filter, HistoryCursor, Subscription } from './types';
-import { settings } from './settings';
-import { log, error } from './log';
+import { parseRelayUrl, settings } from './settings';
+import { clientAddressForLog, log, warn, error } from './log';
 
 // Largest WebSocket frame accepted; also the ceiling for MAX_EVENT_SIZE.
 const WS_MAX_PAYLOAD = 1024 * 1024;
@@ -290,6 +290,76 @@ interface Client {
   // Set once the connection was closed for flooding, so frames still in
   // flight don't add more strikes for the same offence.
   floodClosed: boolean;
+  challenge?: string;
+  auth?: { url: string; keys: Set<string> };
+}
+
+const AUTH_EVENT_KIND = 22242;
+const AUTH_CLOCK_SKEW_SECONDS = 10 * 60;
+let cachedAllowedKeys = '';
+let allowedKeys = new Set<string>();
+
+function isPrivateRelay(): boolean {
+  return settings.getInt('PRIVATE_RELAY_ENABLED') === 1;
+}
+
+function allowedRelayKeys(): Set<string> {
+  const keys = settings.getString('PRIVATE_RELAY_PUBKEYS');
+  if (keys !== cachedAllowedKeys) {
+    allowedKeys = new Set(keys.split(', ').filter(Boolean));
+    cachedAllowedKeys = keys;
+  }
+  return allowedKeys;
+}
+
+function privateRelayAllows(client: Client): boolean {
+  if (!isPrivateRelay()) return true;
+  if (!client.auth || client.auth.url !== settings.getString('PRIVATE_RELAY_URL')) return false;
+  const allowed = allowedRelayKeys();
+  for (const key of client.auth.keys) {
+    if (allowed.has(key)) return true;
+  }
+  return false;
+}
+
+function issueAuthChallenge(client: Client): void {
+  client.challenge = randomBytes(32).toString('hex');
+  client.auth = undefined;
+  send(client.ws, ['AUTH', client.challenge]);
+}
+
+function ensureAuthChallenge(client: Client): void {
+  if (!client.challenge || (client.auth && client.auth.url !== settings.getString('PRIVATE_RELAY_URL'))) {
+    issueAuthChallenge(client);
+  }
+}
+
+function handleAuth(client: Client, raw: unknown): void {
+  const id = eventIdOf(raw);
+  if (!id) {
+    send(client.ws, ['NOTICE', 'invalid: missing auth event id']);
+    return;
+  }
+  const relayUrl = settings.getString('PRIVATE_RELAY_URL');
+  if (!client.challenge || !relayUrl || !validateEvent(raw) ||
+      raw.kind !== AUTH_EVENT_KIND || raw.content !== '' ||
+      Math.abs(Date.now() / 1000 - raw.created_at) > AUTH_CLOCK_SKEW_SECONDS ||
+      raw.tags.filter((tag) => tag[0] === 'challenge').length !== 1 ||
+      raw.tags.filter((tag) => tag[0] === 'relay').length !== 1 ||
+      !raw.tags.some(([key, value]) => key === 'challenge' && value === client.challenge) ||
+      !raw.tags.some(([key, value]) => key === 'relay' && value !== undefined && parseRelayUrl(value) === relayUrl) ||
+      !verifyEventId(raw) || !verifySignature(raw)) {
+    send(client.ws, ['OK', id, false, 'invalid: invalid authentication event']);
+    return;
+  }
+  // Store allowlisted identities only, bounding session state by the configured list.
+  if (!allowedRelayKeys().has(raw.pubkey)) {
+    send(client.ws, ['OK', id, false, 'restricted: public key is not allowed']);
+    return;
+  }
+  if (client.auth?.url !== relayUrl) client.auth = { url: relayUrl, keys: new Set() };
+  client.auth.keys.add(raw.pubkey);
+  send(client.ws, ['OK', id, true, '']);
 }
 
 const clients = new Set<Client>();
@@ -406,6 +476,10 @@ function broadcastEvent(event: NostrEvent): void {
   let serialized: string | undefined;
   for (const client of clients) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
+    if (!privateRelayAllows(client)) {
+      ensureAuthChallenge(client);
+      continue;
+    }
     for (const sub of client.subs.values()) {
       if (matchesSubscription(event, sub)) {
         serialized ??= JSON.stringify(event);
@@ -436,6 +510,10 @@ function handleEvent(client: Client, data: unknown[]): void {
       ? ['OK', id, false, 'invalid: event structure invalid']
       : ['NOTICE', 'invalid: event structure invalid']);
     penalize(client, 'invalid events', STRIKE.invalidEvent);
+    return;
+  }
+  if (raw.kind === AUTH_EVENT_KIND) {
+    send(client.ws, ['OK', raw.id, false, 'invalid: authentication events must use AUTH']);
     return;
   }
   const { id, pubkey, created_at, kind, tags, content, sig } = raw;
@@ -560,7 +638,7 @@ function streamPageBudget(client: Client): number {
 }
 
 function dropSlowConsumer(client: Client, sub: Subscription): void {
-  log(`[!] ${client.ip} slow consumer on "${sub.id}", dropping connection`);
+  warn(`Slow consumer at ${clientAddressForLog(client.ip)}; dropping connection`);
   try {
     client.ws.terminate();
   } catch {
@@ -583,7 +661,7 @@ async function streamStoredEvents(
   try {
     for (;;) {
       // CLOSE, or a new REQ reusing the id, ends this stream.
-      if (client.subs.get(sub.id) !== sub) return;
+      if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
       if (
         client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
         !(await waitForSendBuffer(client.ws))
@@ -592,7 +670,7 @@ async function streamStoredEvents(
         return;
       }
 
-      if (client.subs.get(sub.id) !== sub) return;
+      if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
       const next = pages.next();
       if (next.done) break;
 
@@ -602,7 +680,7 @@ async function streamStoredEvents(
       client.retainedBytes += held;
       try {
         while (page.length) {
-          if (client.subs.get(sub.id) !== sub) return;
+          if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
           if (
             client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
             !(await waitForSendBuffer(client.ws))
@@ -611,7 +689,7 @@ async function streamStoredEvents(
             return;
           }
           // A CLOSE or replacement could arrive while the buffer was draining.
-          if (client.subs.get(sub.id) !== sub) return;
+          if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
           const entry = page.pop()!;
           if (entry.expiresAt === null || entry.expiresAt > Math.floor(Date.now() / 1000)) {
             if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, entry.event]))) return;
@@ -631,7 +709,7 @@ async function streamStoredEvents(
       send(client.ws, ['EOSE', sub.id]);
     }
   } catch (err) {
-    error(`[!] ${client.ip} stream error:`, err);
+    error(`[!] ${clientAddressForLog(client.ip)} stream error:`, err);
     send(client.ws, ['NOTICE', 'error: internal error']);
   } finally {
     client.streams -= 1;
@@ -776,6 +854,18 @@ function handleMessage(client: Client, raw: string): void {
 
   const verb = data[0];
   try {
+    if (verb === 'AUTH' && isPrivateRelay()) return handleAuth(client, data[1]);
+    if ((verb === 'EVENT' || verb === 'REQ') && !privateRelayAllows(client)) {
+      ensureAuthChallenge(client);
+      const reason = 'auth-required: authenticate with an allowed public key';
+      if (verb === 'REQ' && typeof data[1] === 'string' && data[1].length <= 64) {
+        send(client.ws, ['CLOSED', data[1], reason]);
+      } else {
+        const id = eventIdOf(data[1]);
+        send(client.ws, id ? ['OK', id, false, reason] : ['NOTICE', reason]);
+      }
+      return;
+    }
     switch (verb) {
       case 'EVENT': return handleEvent(client, data);
       case 'REQ':   return handleReq(client, data);
@@ -786,7 +876,7 @@ function handleMessage(client: Client, raw: string): void {
     }
   } catch (err) {
     // Never let a single bad message take down the process.
-    error(`[!] ${client.ip} handler error:`, err);
+    error(`[!] ${clientAddressForLog(client.ip)} handler error:`, err);
     send(client.ws, ['NOTICE', 'error: internal error']);
   }
 }
@@ -809,7 +899,7 @@ function buildNip11(): object {
     name: settings.getString('RELAY_NAME') || 'LocaPeer Relay',
     description: settings.getString('RELAY_DESCRIPTION') || 'A self-hosted Nostr relay.',
     contact: settings.getString('RELAY_CONTACT') || undefined,
-    supported_nips: [1, 9, 11, 40],
+    supported_nips: isPrivateRelay() ? [1, 9, 11, 40, 42] : [1, 9, 11, 40],
     software: 'locapeer-relay',
     version: require('../package.json').version || 'unknown',
     limitation: {
@@ -820,7 +910,7 @@ function buildNip11(): object {
       max_subid_length: 64,
       max_event_tags: settings.getInt('MAX_EVENT_TAGS'),
       max_content_length: settings.getInt('MAX_EVENT_SIZE'),
-      auth_required: false,
+      auth_required: isPrivateRelay(),
       payment_required: false,
     },
   };
@@ -963,7 +1053,7 @@ export function createRelay(port: number): http.Server {
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const ip = getClientIp(req);
-    ws.on('error', (err) => error(`[!] ${ip} error:`, err.message));
+    ws.on('error', (err) => error(`[!] ${clientAddressForLog(ip)} error:`, err.message));
 
     // Fast local pre-filter before any DB work.
     if (clients.size >= settings.getInt('MAX_CONNECTIONS')) {
@@ -1028,7 +1118,7 @@ export function createRelay(port: number): http.Server {
     }
     clientLeases.set(client, leaseToken);
     relayEvents.emit('stats');
-    log(`[+] ${ip} connected (total: ${clients.size})`);
+    log(`[+] ${clientAddressForLog(ip)} connected (total: ${clients.size})`);
 
     ws.on('message', (buf) => {
       handleMessage(client, buf.toString());
@@ -1040,9 +1130,10 @@ export function createRelay(port: number): http.Server {
 
     ws.on('close', () => {
       cleanupClient(client, leaseToken);
-      log(`[-] ${ip} disconnected (total: ${clients.size})`);
+      log(`[-] ${clientAddressForLog(ip)} disconnected (total: ${clients.size})`);
     });
 
+    if (isPrivateRelay()) issueAuthChallenge(client);
     send(ws, ['NOTICE', 'welcome to locapeer-relay']);
   });
 

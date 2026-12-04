@@ -257,6 +257,7 @@
     <nav class="nav" aria-label="Panel sections">
       <button class="tab active" type="button" data-view="dashboard" aria-current="page">Dashboard</button>
       <button class="tab" type="button" data-view="bans">Bans</button>
+      <button class="tab" type="button" data-view="logs">Logs</button>
       <button class="tab" type="button" data-view="settings">Settings</button>
     </nav>
     <div id="dashboard-view">
@@ -291,6 +292,18 @@
           <li>Add a <b>block</b> rule on the WAN interface with that alias as the source.</li>
           <li>Note: clients arriving through the Cloudflare Tunnel never reach OPNsense directly, so this list only blocks traffic that hits your network without the tunnel. The relay itself refuses banned IPs either way.</li>
         </ol>
+      </section>
+    </div>
+    <div id="logs-view" class="hidden">
+      <section>
+        <div class="section-head">
+          <h2>Relay Logs</h2>
+          <span class="spacer"></span>
+          <button class="secondary" type="button" id="logs-refresh">Refresh</button>
+        </div>
+        <p class="lead">Recent warnings and errors from this relay process. Logs clear on restart.</p>
+        <p id="logs-status" role="status"></p>
+        <div class="table-scroll" id="logs-list" role="region" aria-label="Relay logs" tabindex="0"></div>
       </section>
     </div>
     <div id="settings-view" class="hidden">
@@ -378,6 +391,9 @@ function leavePanel(message) {
   $('acct-form').reset();
   $('settings').replaceChildren();
   $('bans-list').replaceChildren();
+  $('logs-list').replaceChildren();
+  $('logs-status').textContent = '';
+  $('logs-refresh').disabled = false;
   $('bans-count').textContent = '';
   $('banlist-url').textContent = '';
   $('stats').replaceChildren();
@@ -828,6 +844,10 @@ async function loadSettings() {
             ${control}
             <p class="help field-err" id="err-${def.key}" hidden></p>
             ${help}${apply}
+            <div class="row">
+              <p class="help" data-setting-source="${def.key}"></p>
+              <button type="button" class="secondary" data-setting-reset="${def.key}" aria-label="Reset ${esc(def.label)}" hidden>Reset</button>
+            </div>
           </div>`;
       }).join('')}
     </section>`).join('') + '</form>';
@@ -853,6 +873,11 @@ async function loadSettings() {
     const input = $('f-' + def.key);
     if (!input) continue;
     input.addEventListener('change', () => saveSetting(def));
+  }
+  for (const def of defs) {
+    const reset = document.querySelector('[data-setting-reset="' + def.key + '"]');
+    renderSettingSource(def.key, data.sources[def.key]);
+    reset.addEventListener('click', () => resetSetting(def));
   }
   // The ban list URL embeds a settings field, so refresh it once the settings
   // exist: opening Bans first used to render the URL without its token.
@@ -888,6 +913,10 @@ function toastInto(el, msg, ok) {
 function renderBanlistUrl() {
   if (!defs.length) {
     $('banlist-url').textContent = 'Block list URL available after settings load.';
+    return;
+  }
+  if (String(savedValues.BANLIST_ENABLED) === '0') {
+    $('banlist-url').textContent = 'Firewall ban feed is disabled.';
     return;
   }
   const token = String(savedValues.BANLIST_TOKEN ?? '').trim();
@@ -974,6 +1003,48 @@ function setFieldError(key, message) {
   $('settings-retry').classList.toggle('hidden', failedSettings.size === 0);
 }
 
+function renderSettingSource(key, source) {
+  const labels = { default: 'Built-in default', environment: 'Environment', saved: 'Saved override' };
+  const label = document.querySelector('[data-setting-source="' + key + '"]');
+  const reset = document.querySelector('[data-setting-reset="' + key + '"]');
+  if (label) label.textContent = labels[source] || '';
+  if (reset) reset.hidden = source !== 'saved';
+}
+
+function applySettingResponse(key, data) {
+  savedValues[key] = data.values[key];
+  renderSettingSource(key, data.sources[key]);
+  if (key === 'BANLIST_TOKEN' || key === 'BANLIST_ENABLED') renderBanlistUrl();
+}
+
+async function resetSetting(def) {
+  const key = def.key;
+  if (settingSaves.has(key)) return;
+  const input = $('f-' + key);
+  const reset = document.querySelector('[data-setting-reset="' + key + '"]');
+  input.disabled = reset.disabled = true;
+  try {
+    const data = await api('/api/settings', jsonRequest('PUT', { values: { [key]: null } }));
+    applySettingResponse(key, data);
+    if (def.bool) {
+      input.checked = settingIsOn(savedValues[key]);
+      document.querySelector('[data-state="' + key + '"]').textContent = input.checked ? 'On' : 'Off';
+    } else {
+      input.value = savedValues[key];
+    }
+    setFieldError(key, '');
+    toast('Setting reset', true);
+    if (reset.hidden) {
+      input.disabled = false;
+      input.focus();
+    }
+  } catch (error) {
+    if (!(error instanceof AuthError)) toast(error.fields?.[key] || error.message, false);
+  } finally {
+    input.disabled = reset.disabled = false;
+  }
+}
+
 // A field can be edited again while the first request is in flight. Serialise
 // its writes, keeping the latest committed value, including a revert.
 async function saveSetting(def) {
@@ -997,8 +1068,7 @@ async function saveSetting(def) {
       }
       try {
         const data = await api('/api/settings', jsonRequest('PUT', { values: { [key]: next } }));
-        savedValues[key] = data.values[key];
-        if (key === 'BANLIST_TOKEN') renderBanlistUrl();
+        applySettingResponse(key, data);
         if (state.next === undefined && settingValue(def) === next) {
           if (!def.bool) $('f-' + key).value = savedValues[key];
           setFieldError(key, '');
@@ -1036,6 +1106,35 @@ bindSubmit($('acct-form'), async () => {
   else $('acct-toast').textContent = '';
 });
 
+async function loadLogs() {
+  const refresh = $('logs-refresh');
+  if (refresh.disabled) return;
+  const session = sessionVersion;
+  refresh.disabled = true;
+  $('logs-status').textContent = 'Loading logs…';
+  try {
+    const { issues } = await api('/api/logs');
+    if (session !== sessionVersion) return;
+    $('logs-status').textContent = issues.length ? '' : 'No warnings or errors recorded.';
+    $('logs-list').innerHTML = issues.length ? `
+      <table class="bans-table">
+        <thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Message</th></tr></thead>
+        <tbody>${issues.map((issue) => `
+          <tr><td class="nowrap">${esc(new Date(issue.timestamp).toLocaleString())}</td>
+          <td>${issue.level === 'error' ? 'Error' : 'Warning'}</td>
+          <td>${esc(issue.message)}</td></tr>`).join('')}</tbody>
+      </table>` : '';
+  } catch (error) {
+    if (!(error instanceof AuthError) && session === sessionVersion) {
+      $('logs-status').textContent = 'Failed to load logs. ' + error.message;
+    }
+  } finally {
+    if (session === sessionVersion) refresh.disabled = false;
+  }
+}
+
+$('logs-refresh').addEventListener('click', loadLogs);
+
 function showView(name) {
   for (const tab of document.querySelectorAll('.tab')) {
     const active = tab.dataset.view === name;
@@ -1046,6 +1145,7 @@ function showView(name) {
   }
   if (name === 'dashboard') drawHistory();
   if (name === 'bans') loadBans();
+  if (name === 'logs') loadLogs();
 }
 
 for (const tab of document.querySelectorAll('.tab')) {

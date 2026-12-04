@@ -5,4 +5,5 @@ dist/
 *.db-wal
 test/.tmp/
 .env
+relay.env
 backups/
