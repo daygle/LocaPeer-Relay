@@ -89,6 +89,69 @@ test('a large outbox flush is throttled, not disconnected and flood-banned', asy
   client.ws.close();
 });
 
+test('a throttled LocaPeer REQ reconnects and replays the active subscriptions', async (t) => {
+  const relay = await startRelay({ RATE_LIMIT_MESSAGES: '1', RATE_LIMIT_BURST: '2' });
+  t.after(() => relay.kill());
+
+  const recipient = 'b'.repeat(64);
+  const since = Math.floor(Date.now() / 1000);
+  const live = ['REQ', 'lp-hb', { kinds: [44, 1040, 1072], '#p': [recipient], since }];
+  const catchup = ['REQ', 'lp-hb-catchup', { kinds: [1040, 1041], '#p': [recipient], since, limit: 1000 }];
+  const publisher = await connect();
+  t.after(() => publisher.ws.close());
+  const heartbeat = makeEvent({ kind: 1040, tags: [['p', recipient]], createdAt: since });
+  publisher.ws.send(JSON.stringify(['EVENT', heartbeat]));
+  assert.ok(await waitFor(() => publisher.messages.some(([verb, id, accepted]) =>
+    verb === 'OK' && id === heartbeat.id && accepted
+  )));
+
+  const client = await connect();
+  t.after(() => client.ws.close());
+  let closeCode;
+  client.ws.once('close', (code) => { closeCode = code; });
+
+  client.ws.send(JSON.stringify(live));
+  client.ws.send(JSON.stringify(live));
+  client.ws.send(JSON.stringify(catchup));
+  assert.ok(await waitFor(() => closeCode !== undefined), 'the rejected REQ must trigger a reconnect');
+  assert.equal(closeCode, 1013);
+
+  const reconnected = await connect();
+  t.after(() => reconnected.ws.close());
+  for (const req of [live, catchup]) reconnected.ws.send(JSON.stringify(req));
+  assert.ok(await waitFor(() => [live, catchup].every(([, id]) =>
+    reconnected.messages.some(([verb, subId]) => verb === 'EOSE' && subId === id)
+  )), 'both replayed subscriptions must receive EOSE');
+  const catchupFrames = reconnected.messages.filter(([, subId]) => subId === catchup[1]);
+  assert.deepEqual(catchupFrames, [['EVENT', catchup[1], heartbeat], ['EOSE', catchup[1]]]);
+});
+
+test('a throttled LocaPeer CLOSE still cancels a typing subscription', async (t) => {
+  const relay = await startRelay({ RATE_LIMIT_MESSAGES: '1', RATE_LIMIT_BURST: '1' });
+  t.after(() => relay.kill());
+
+  const recipient = 'b'.repeat(64);
+  const subId = `lp-dm-${recipient.slice(0, 16)}`;
+  const filter = { kinds: [1053], '#p': [recipient], since: Math.floor(Date.now() / 1000) };
+  const client = await connect();
+  const observer = await connect();
+  const publisher = await connect();
+  for (const { ws } of [client, observer, publisher]) t.after(() => ws.close());
+
+  observer.ws.send(JSON.stringify(['REQ', subId, filter]));
+  assert.ok(await waitFor(() => observer.messages.some(([verb]) => verb === 'EOSE')));
+  client.ws.send(JSON.stringify(['REQ', subId, filter]));
+  client.ws.send(JSON.stringify(['CLOSE', subId]));
+  assert.ok(await waitFor(() => noticesOf(client.messages).some((n) => n.includes('rate limit exceeded'))));
+
+  const typing = makeEvent({ kind: 1053, tags: [['p', recipient]], content: 'typing' });
+  publisher.ws.send(JSON.stringify(['EVENT', typing]));
+  const receivedTyping = ([verb, id, event]) => verb === 'EVENT' && id === subId && event.id === typing.id;
+  assert.ok(await waitFor(() => observer.messages.some(receivedTyping)), 'the control subscription must get the event');
+  assert.equal(await waitFor(() => client.messages.some(receivedTyping), 200), false);
+  assert.equal(client.ws.readyState, WebSocket.OPEN);
+});
+
 test('rate limits messages per connection and closes after repeated violations', async (t) => {
   const relay = await startRelay({ RATE_LIMIT_MESSAGES: '60', RATE_LIMIT_BURST: '5' });
   t.after(() => relay.kill());

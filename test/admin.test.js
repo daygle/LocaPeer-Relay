@@ -104,6 +104,45 @@ test('admin API: first-run setup gates access and persists the account in the DB
   }
 });
 
+test('admin login supports UTF-8 credentials and the panel handles its own rejection', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  const username = 'Rélay Admin';
+  const password = 'test:pässword 🔑';
+  const invalid = await adminFetch(adminPort, '/api/setup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'unusable:name', password }),
+  });
+  assert.equal(invalid.res.status, 400);
+  assert.deepEqual(invalid.body.errors, [{ field: 'username', message: 'Username cannot contain a colon' }]);
+  const setup = await adminFetch(adminPort, '/api/setup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(setup.res.status, 200);
+
+  const panel = { 'X-LocaPeer-Panel': '1' };
+  // Opening a protected URL without credentials should not lock out a login.
+  for (let i = 0; i < 12; i++) {
+    const denied = await adminFetch(adminPort, '/api/stats', { headers: panel });
+    assert.equal(denied.res.status, 401);
+    assert.equal(denied.res.headers.get('WWW-Authenticate'), null);
+    assert.equal(denied.body.error, 'Invalid username or password');
+  }
+  const ordinary = await adminFetch(adminPort, '/api/stats');
+  assert.match(ordinary.res.headers.get('WWW-Authenticate'), /^Basic .*charset="UTF-8"/);
+  const authorization = 'basic ' + Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
+  const loggedIn = await adminFetch(adminPort, '/api/stats', { headers: { ...panel, Authorization: authorization } });
+  assert.equal(loggedIn.res.status, 200);
+  const rotation = await adminFetch(adminPort, '/api/credentials', {
+    method: 'POST', headers: { ...panel, Authorization: authorization, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'unusable:name', password }),
+  });
+  assert.equal(rotation.res.status, 400);
+  assert.equal((await adminFetch(adminPort, '/api/stats', { headers: { Authorization: authorization } })).res.status, 200);
+});
+
 test('admin API: rotating the credentials revokes the old password immediately', async (t) => {
   fs.mkdirSync(TMP_DIR, { recursive: true });
   const dbPath = path.join(TMP_DIR, `rotate-${process.pid}-${Date.now()}.db`);

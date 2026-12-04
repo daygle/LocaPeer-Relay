@@ -392,6 +392,8 @@ export function saveEvent(event: NostrEvent): SaveResult {
 // LocaPeer's heartbeat catch-up asks for up to 1000 events in one REQ; a
 // lower cap would silently drop the oldest part of an offline gap.
 export const MAX_QUERY_LIMIT = 1000;
+// Small enough to leave room in the Android inbound queue even for inline media.
+export const HISTORY_PAGE_LIMIT = 24;
 
 // NIP-01 allows ids and authors to be full 64-char hex values or prefixes.
 // Full-length values use an exact IN lookup (index-friendly); shorter values
@@ -468,9 +470,11 @@ export function* iterateEventPages(
   const seen = new Set<string>();
 
   for (const filter of filters) {
-    const limit = Math.min(filter.limit ?? MAX_QUERY_LIMIT, MAX_QUERY_LIMIT);
+    const cap = filter.locapeer_page ? HISTORY_PAGE_LIMIT : MAX_QUERY_LIMIT;
+    const limit = Math.min(filter.limit ?? cap, cap);
     let fetched = 0;
-    let cursor: { createdAt: number; id: string } | null = null;
+    const before = filter.locapeer_page?.before;
+    let cursor = before ? { createdAt: before.created_at, id: before.id } : null;
     // Measured rows that have not been returned yet, in result order.
     let pending: EventCandidate[] = [];
 
