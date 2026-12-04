@@ -79,6 +79,63 @@ test('admin API: first-run setup gates access and persists the account in the DB
   }
 });
 
+test('admin API: rotating the credentials revokes the old password immediately', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `rotate-${process.pid}-${Date.now()}.db`);
+
+  // Two processes sharing the database: relay B performs the rotation while
+  // relay A has already verified (and cached) the old credentials.
+  const adminA = nextAdminPort();
+  const relayA = await startRelay({ ADMIN_PORT: String(adminA) }, { dbPath, port: 7917 });
+  const adminB = nextAdminPort();
+  const relayB = await startRelay({ ADMIN_PORT: String(adminB) }, { dbPath, port: 7918 });
+  t.after(async () => {
+    await relayB.kill();
+    await relayA.kill();
+  });
+  await setupAdmin(adminA);
+
+  const oldAuth = adminAuth();
+  const newAuth = 'Basic ' + Buffer.from('operator:new-passw0rd').toString('base64');
+  const post = (port, headers, body) => adminFetch(port, '/api/credentials', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const status = async (port, auth) => (await adminFetch(port, '/api/stats', { headers: { Authorization: auth } })).res.status;
+
+  // Rotation requires the current credentials.
+  const anon = await post(adminB, {}, { username: 'operator', password: 'new-passw0rd' });
+  assert.equal(anon.res.status, 401, 'expected 401 without credentials');
+
+  // The credentials are still validated like the first-run setup.
+  const weak = await post(adminB, { Authorization: oldAuth }, { username: 'op', password: 'short' });
+  assert.equal(weak.res.status, 400);
+  assert.ok(weak.body.errors.length > 0, 'expected validation errors');
+
+  // Prime both processes' verification caches with the current password.
+  assert.equal(await status(adminA, oldAuth), 200);
+  assert.equal(await status(adminB, oldAuth), 200);
+
+  const rotated = await post(adminB, { Authorization: oldAuth }, { username: 'operator', password: 'new-passw0rd' });
+  assert.equal(rotated.res.status, 200);
+  assert.equal(rotated.body.ok, true);
+
+  // A cached success must not keep the old password alive - in this process or
+  // in the other relay process that shares the database.
+  assert.equal(await status(adminB, oldAuth), 401, 'the old password must stop working at once');
+  assert.equal(await status(adminA, oldAuth), 401, 'the old password must be revoked fleet-wide');
+  assert.equal(await status(adminA, newAuth), 200, 'the new credentials must be accepted');
+  assert.equal(await status(adminB, newAuth), 200, 'the new credentials must be accepted');
+
+  // The rotation is audited, and the password never reaches the audit log.
+  const audit = await adminFetch(adminA, '/api/audit', { headers: { Authorization: newAuth } });
+  const entry = audit.body.entries.find((e) => e.action === 'admin_credentials_change');
+  assert.ok(entry, 'expected an audit entry for the rotation');
+  assert.equal(entry.detail, 'operator');
+  assert.equal(JSON.stringify(audit.body.entries).includes('new-passw0rd'), false, 'the password must never be logged');
+});
+
 test('admin API: reads settings, applies changes to enforcement, rejects invalid values', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });

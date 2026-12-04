@@ -123,11 +123,14 @@ What you can do:
   contact info returned in relay information responses.
 - **Set event retention** - automatically prune events older than N days
   (or keep forever by default).
+- **Rotate the admin credentials** - change the panel username and password
+  under Settings → Admin Account; the old password stops working at once.
 
 First run: the first time you open the panel it asks you to create the
 admin username and password. The credentials are stored (scrypt-hashed with
 a per-account salt) in the relay database - nothing sensitive lives in
-`.env`. After that, every panel visit requires the login.
+`.env`. After that, every panel visit requires the login, and you can change
+the username and password at any time under **Settings → Admin Account**.
 
 Security notes:
 

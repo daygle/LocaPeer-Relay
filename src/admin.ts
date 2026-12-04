@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
-import { isAdminConfigured, createAdminAccount, verifyAdmin } from './auth';
+import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { log, error } from './log';
 
 // The admin panel is meant to be reachable only from your internal network:
@@ -499,6 +499,21 @@ export function startAdminServer(): http.Server {
           return;
         }
         sendJson(res, 200, { values: settings.snapshot() });
+        return;
+      }
+
+      // Rotate the admin credentials. The request is authenticated with the
+      // current pair, so the panel can replace it without asking for the old
+      // password again; the old password stops working immediately.
+      if (req.method === 'POST' && pathname === '/api/credentials') {
+        const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
+        const errors = changeAdminCredentials(body.username, body.password);
+        if (errors.length > 0) {
+          sendJson(res, 400, { errors });
+          return;
+        }
+        auditLog('admin_credentials_change', ip, String(body.username).trim());
+        sendJson(res, 200, { ok: true });
         return;
       }
 

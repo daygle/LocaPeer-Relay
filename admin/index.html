@@ -220,6 +220,26 @@
     </div>
     <div id="settings-view" class="hidden">
       <div id="settings"></div>
+      <section>
+        <h2>Admin Account</h2>
+        <p class="lead">Change the username and password for this panel. The change applies immediately and the old password stops working.</p>
+        <div class="field">
+          <label for="acct-user">New username</label>
+          <input id="acct-user" type="text" autocomplete="username">
+        </div>
+        <div class="field">
+          <label for="acct-pass">New password</label>
+          <input id="acct-pass" type="password" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="acct-pass2">Confirm new password</label>
+          <input id="acct-pass2" type="password" autocomplete="new-password">
+        </div>
+        <div class="actions">
+          <button id="acct-save">Update Credentials</button>
+          <span id="acct-toast" class="toast"></span>
+        </div>
+      </section>
       <div class="actions">
         <button id="save">Save Settings</button>
         <span id="toast" class="toast"></span>
@@ -713,6 +733,46 @@ $('save').addEventListener('click', async () => {
     toast('Settings saved.', true);
   } catch (e) {
     toast('Error: ' + e.message, false);
+  }
+});
+
+$('acct-save').addEventListener('click', async () => {
+  const el = $('acct-toast');
+  const say = (msg, ok) => {
+    el.className = 'toast ' + (ok ? 'ok' : 'err');
+    el.textContent = msg;
+  };
+  const username = $('acct-user').value.trim();
+  const password = $('acct-pass').value;
+  if (password !== $('acct-pass2').value) {
+    say('Passwords do not match.', false);
+    return;
+  }
+  try {
+    const res = await fetch('/api/credentials', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader()),
+      body: JSON.stringify({ username, password }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearCreds();
+      showLogin('Session expired - log in again.');
+      return;
+    }
+    if (!res.ok) {
+      const first = (body.errors && body.errors[0] && body.errors[0].message) || body.error || res.statusText;
+      say('Error: ' + first, false);
+      return;
+    }
+    // Keep the panel authenticated with the new credentials.
+    setCreds(username, password);
+    $('acct-user').value = '';
+    $('acct-pass').value = '';
+    $('acct-pass2').value = '';
+    say('Credentials updated.', true);
+  } catch (e) {
+    say('Error: ' + e.message, false);
   }
 });
 

@@ -78,7 +78,9 @@ authentication, authorization, or encryption at the relay level:
 - **Keep the admin panel internal.** The admin HTTP server (`ADMIN_PORT`,
   default 8080) is meant for LAN access only - never publish it through the
   tunnel or a public proxy. The admin credentials are created on first run
-  and stored scrypt-hashed in the relay database. The panel is plain HTTP,
+  and stored scrypt-hashed in the relay database; they can be rotated from
+  the panel's Settings tab, which revokes the old password immediately. The
+  panel is plain HTTP,
   so restrict it to your trusted LAN. Settings are stored in plaintext in
   the database, including the Cloudflare tunnel token, so restrict access
   to the database file and the `tunnel.env` file it writes.
