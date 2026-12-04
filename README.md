@@ -43,19 +43,20 @@ All settings are environment variables:
 | `AUTOBAN_DURATION_MINUTES` | `60` | First ban length; each repeat within 7 days doubles it, up to 7 days |
 | `BANLIST_TOKEN` | *(empty)* | If set, `/api/banlist.txt` requires `?token=<value>` |
 | `WS_PING_INTERVAL_MS` | `30000` | How often the relay sends WebSocket ping frames; clients that do not answer are disconnected. Keeps idle connections alive through intermediaries (e.g. Cloudflare) that drop silent connections |
-| `ADMIN_PORT` | `8080` | Admin panel HTTP port (internal/LAN access only) |
-| `ADMIN_HOST` | `0.0.0.0` | Address the admin panel binds to |
-| `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the admin panel writes the Cloudflare tunnel token for the cloudflared container |
+| `ADMIN_PORT` | `8080` | Administrator panel HTTP port (internal/LAN access only) |
+| `ADMIN_HOST` | `0.0.0.0` | Address the administrator panel binds to |
+| `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the administrator panel writes the Cloudflare tunnel token for the cloudflared container |
 
-> The admin account and every tunable setting above live in the relay
+> The administrator account and every tunable setting above live in the relay
 > database, not in the environment. The environment value only seeds the
 > initial default on first boot; after the first edit in the panel the
 > database wins. The few variables that stay env-only (`PORT`, `DB_PATH`,
 > `ADMIN_PORT`, `ADMIN_HOST`, `TUNNEL_ENV_PATH`) are bootstrap settings the
 > process needs before it can serve anything.
 
-> Most of these variables can be changed at runtime through the admin panel
-> instead of the environment; see the [Admin panel](#admin-panel) section.
+> Most of these variables can be changed at runtime through the administrator
+> panel instead of the environment; see the [Administrator panel](#admin-panel)
+> section.
 > The environment value seeds the initial default, and the database overrides
 > it once a value is edited in the panel.
 
@@ -84,7 +85,8 @@ LocaPeer client never sends invalid or malformed messages.
   Tunnel the client address comes from `CF-Connecting-IP` (see
   `TRUST_CF_CONNECTING_IP`); if that is off, every client shares the
   `cloudflared` address, and banning it would cut everyone off.
-- The admin panel's **Bans** tab lists active bans and can unban an address.
+- The administrator panel's **Bans** tab lists active bans and can unban an
+  address.
 
 ### Firewall block list
 
@@ -96,10 +98,12 @@ WAN. Traffic arriving through the Cloudflare Tunnel never reaches the firewall
 directly, so this only blocks traffic that reaches your network without the
 tunnel; the relay itself refuses banned addresses either way.
 
-## Admin panel
+<a id="admin-panel"></a>
 
-The relay ships with a small admin panel for editing runtime settings and
-watching live stats. It runs on its own HTTP port (`ADMIN_PORT`, default
+## Administrator panel
+
+The relay ships with a small administrator panel for editing runtime settings
+and watching live stats. It runs on its own HTTP port (`ADMIN_PORT`, default
 8080) and is **intended for internal/LAN access only** - publish it on your
 host and never route it through the Cloudflare tunnel or a public reverse
 proxy. With Docker it is published on the host automatically:
@@ -123,14 +127,16 @@ What you can do:
   contact info returned in relay information responses.
 - **Set event retention** - automatically prune events older than N days
   (or keep forever by default).
-- **Rotate the admin credentials** - change the panel username and password
-  under Settings → Admin Account; the old password stops working at once.
+- **Rotate the administrator credentials** - change the panel username and
+  password under Settings → Administrator Account; the old password stops
+  working at once, and any live stats stream opened with it is closed.
 
 First run: the first time you open the panel it asks you to create the
-admin username and password. The credentials are stored (scrypt-hashed with
-a per-account salt) in the relay database - nothing sensitive lives in
-`.env`. After that, every panel visit requires the login, and you can change
-the username and password at any time under **Settings → Admin Account**.
+administrator username and password. The credentials are stored
+(scrypt-hashed with a per-account salt) in the relay database - nothing
+sensitive lives in `.env`. After that, every panel visit requires the login,
+and you can change the username and password at any time under
+**Settings → Administrator Account**.
 
 Security notes:
 
@@ -139,11 +145,11 @@ Security notes:
 - Responses are served with a strict Content-Security-Policy (per-request
   nonce, no `unsafe-inline`), no-store caching, and anti-framing and
   referrer-leak headers.
-- Settings and the admin credentials are stored in the `settings` table of
-  the relay database; when multiple relay processes share a database, edits
-  propagate to the others within about a minute.
-- The panel is served by the relay process; if the admin port is already in
-  use, the relay logs a warning and keeps running without the panel.
+- Settings and the administrator credentials are stored in the `settings`
+  table of the relay database; when multiple relay processes share a
+  database, edits propagate to the others within about a minute.
+- The panel is served by the relay process; if the administrator port is
+  already in use, the relay logs a warning and keeps running without the panel.
 
 ## Running without Docker
 
@@ -177,7 +183,7 @@ cleaned up after each run.
 
 ## Prometheus metrics
 
-The admin server exposes a Prometheus-compatible metrics endpoint at
+The administrator server exposes a Prometheus-compatible metrics endpoint at
 `GET /metrics` (unauthenticated, LAN-only). It returns the following gauges
 and counters:
 
@@ -264,10 +270,9 @@ pages in small batches every hour, and again right after a retention prune, so
 neither the WAL nor the database file keeps growing with deleted data. Kind-5
 deletion events are kept regardless of `RETENTION_DAYS`, so a deleted event
 stays deleted and cannot be republished after its tombstone would otherwise
-have aged out. The
-admin panel shows the free page count and the bytes reclaimed since startup,
-and `/metrics` exposes `relay_db_free_pages`, `relay_db_free_bytes` and
-`relay_db_reclaimed_bytes_total`.
+have aged out. The administrator panel shows the free page count and the bytes
+reclaimed since startup, and `/metrics` exposes `relay_db_free_pages`,
+`relay_db_free_bytes` and `relay_db_reclaimed_bytes_total`.
 
 Databases created by older versions are converted to incremental auto-vacuum
 on the first start after updating. That conversion needs one `VACUUM`, which
@@ -312,15 +317,18 @@ restored file from the same (or an older) version works as-is.
 ### Health checks
 
 `docker compose ps` shows the relay's health status - the container runs a
-healthcheck that probes `GET /api/health` on the admin port. The endpoint
-is unauthenticated (it is LAN-only and also useful for uptime monitors)
-and reports `ok`, the version, live connection count, and stored events.
+healthcheck that probes `GET /api/health` on the administrator port. The
+endpoint is unauthenticated (it is LAN-only and also useful for uptime
+monitors) and reports `ok`, the version, live connection count, and stored
+events.
 
-### Admin login protection
+<a id="admin-login-protection"></a>
 
-The admin API throttles failed logins per IP: 5 failures in a row lock that
-IP out for 15 minutes (a 429 with `Retry-After`). Successful logins reset
-the counter.
+### Administrator login protection
+
+The administrator API throttles failed logins per IP: 5 failures in a row lock
+that IP out for 15 minutes (a 429 with `Retry-After`). Successful logins
+reset the counter.
 
 ## Reverse proxy with HAProxy (recommended)
 
@@ -378,9 +386,9 @@ Cloudflare proxies WebSockets on all plans, so `wss://` works out of the box.
    over Docker's internal network; the tunnel and the edge handle `wss://`.
 4. Give cloudflared the token. Two ways:
 
-   - **Preferred:** save it in the [admin panel](#admin-panel) (Settings →
-     Cloudflare Tunnel). The relay writes it to `tunnel.env` in the data
-     volume, then apply it with:
+   - **Preferred:** save it in the [administrator panel](#admin-panel)
+     (Settings → Cloudflare Tunnel). The relay writes it to `tunnel.env` in
+     the data volume, then apply it with:
 
      ```bash
      docker compose restart cloudflared
@@ -413,7 +421,7 @@ Notes:
 | NIP | Description |
 |---|---|
 | [01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol flow (EVENT, REQ, CLOSE, NOTICE, EOSE, OK) |
-| [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5), scoped to the deleting author |
+| [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5) by `e` id and by `a` address for replaceable and addressable events, scoped to the deleting author |
 | [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay information document (`Accept: application/nostr+json`) |
 | [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration timestamp: expired events are rejected at ingestion, never served, and removed by maintenance |
 

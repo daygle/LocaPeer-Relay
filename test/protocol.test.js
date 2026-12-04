@@ -323,6 +323,102 @@ test('NIP-09: a kind-5 event deletes the author\'s referenced events only', asyn
   client.ws.close();
 });
 
+test('NIP-09: an a tag retracts the author\'s replaceable and addressable events', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const author = randomBytes(32);
+  const other = randomBytes(32);
+
+  // An event id repeats when the same event is sent again, so a response is
+  // matched by count: waiting for "an OK for this id" would accept the first.
+  const okCount = (id) => client.messages.filter((m) => m[0] === 'OK' && m[1] === id).length;
+  const send = async (e) => {
+    const before = okCount(e.id);
+    client.ws.send(JSON.stringify(['EVENT', e]));
+    await waitFor(() => okCount(e.id) > before, 5000);
+    return client.messages.filter((m) => m[0] === 'OK' && m[1] === e.id).pop();
+  };
+  const query = async (sub, filter) => {
+    client.ws.send(JSON.stringify(['REQ', sub, filter]));
+    await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === sub), 5000);
+    return client.messages.filter((m) => m[0] === 'EVENT' && m[1] === sub).map((m) => m[2].id);
+  };
+
+  const article = makeEvent({ kind: 30023, content: 'long form', tags: [['d', 'post-1']], priv: author });
+  assert.equal((await send(article))[2], true);
+  const authorPub = article.pubkey;
+
+  // A coordinate naming someone else's pubkey cannot retract their address, and
+  // an "a" tag on a kind that has no address is not a way to wipe that kind.
+  const theirs = makeEvent({ kind: 30023, content: 'not yours', tags: [['d', 'theirs']], priv: other });
+  assert.equal((await send(theirs))[2], true);
+  const note = makeEvent({ kind: 1, content: 'keep me', priv: author });
+  assert.equal((await send(note))[2], true);
+  const hostile = makeEvent({
+    kind: 5, content: '', priv: author,
+    tags: [['a', `30023:${theirs.pubkey}:theirs`], ['a', `1:${authorPub}:`], ['k', '30023'], ['k', '1']],
+  });
+  assert.equal((await send(hostile))[2], true);
+  assert.ok((await query('theirs', { kinds: [30023], authors: [theirs.pubkey] })).includes(theirs.id),
+    'another author\'s address must survive');
+  assert.ok((await query('note', { kinds: [1], authors: [authorPub] })).includes(note.id),
+    'a kind without an address must not be wiped by an a tag');
+
+  // The author retracts their own address, naming the coordinate and its kind.
+  const deletion = makeEvent({
+    kind: 5, content: 'retracted', priv: author,
+    tags: [['a', `30023:${authorPub}:post-1`], ['k', '30023']],
+  });
+  assert.equal((await send(deletion))[2], true);
+  assert.ok(!(await query('after', { kinds: [30023], authors: [authorPub] })).includes(article.id),
+    'the addressable event must be deleted');
+  assert.ok((await query('del', { ids: [deletion.id] })).includes(deletion.id),
+    'the deletion request is kept for offline peers');
+
+  // Re-publishing the retracted version is refused.
+  const replay = await send(article);
+  assert.equal(replay[2], false);
+  assert.match(replay[3], /^blocked:/);
+
+  // A deletion that arrives before the event still blocks it later.
+  const early = makeEvent({
+    kind: 5, content: '', priv: author,
+    tags: [['a', `30023:${authorPub}:post-2`], ['k', '30023']],
+  });
+  assert.equal((await send(early))[2], true);
+  const late = makeEvent({
+    kind: 30023, content: 'published later', tags: [['d', 'post-2']], priv: author,
+    createdAt: early.created_at,
+  });
+  const lateOk = await send(late);
+  assert.equal(lateOk[2], false, 'an event at a deleted address must be refused');
+  assert.match(lateOk[3], /^blocked:/);
+
+  // NIP-09 covers versions up to the deletion request's created_at only, so a
+  // newer version of the same address can be published afterwards.
+  const updated = makeEvent({
+    kind: 30023, content: 'rewritten', tags: [['d', 'post-1']], priv: author,
+    createdAt: deletion.created_at + 1,
+  });
+  assert.equal((await send(updated))[2], true, 'a newer version of the address must be accepted');
+  assert.ok((await query('new', { kinds: [30023], authors: [authorPub] })).includes(updated.id));
+
+  // A plain replaceable event (kind 0) is addressed with an empty identifier.
+  const meta = makeEvent({ kind: 0, content: '{"name":"a"}', priv: author });
+  assert.equal((await send(meta))[2], true);
+  const metaDeletion = makeEvent({
+    kind: 5, content: '', priv: author,
+    tags: [['a', `0:${authorPub}:`], ['k', '0']],
+  });
+  assert.equal((await send(metaDeletion))[2], true);
+  assert.ok(!(await query('meta', { kinds: [0], authors: [authorPub] })).includes(meta.id),
+    'a kind-0 event must be retractable by its address');
+
+  client.ws.close();
+});
+
 test('honours a REQ limit of 1000 (LocaPeer heartbeat catch-up)', async (t) => {
   const relay = await startRelay({ RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000' });
   t.after(() => relay.kill());

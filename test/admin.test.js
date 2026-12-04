@@ -136,6 +136,51 @@ test('admin API: rotating the credentials revokes the old password immediately',
   assert.equal(JSON.stringify(audit.body.entries).includes('new-passw0rd'), false, 'the password must never be logged');
 });
 
+test('admin API: rotating the credentials closes open stats streams', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  const oldAuth = adminAuth();
+
+  // A stream is authorised once, when it opens, so it must be closed explicitly
+  // when that credential stops being valid.
+  const openStream = async (auth) => {
+    const res = await fetch(`http://127.0.0.1:${adminPort}/api/stats/stream`, { headers: { Authorization: auth } });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.ok(first.value && !first.done, 'expected an initial stats frame');
+    return reader;
+  };
+
+  const reader = await openStream(oldAuth);
+
+  const rotated = await adminFetch(adminPort, '/api/credentials', {
+    method: 'POST',
+    headers: { Authorization: oldAuth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'operator', password: 'new-passw0rd' }),
+  });
+  assert.equal(rotated.res.status, 200);
+
+  // The already-open stream must end rather than keep delivering stats.
+  const ended = await Promise.race([
+    reader.read().then((r) => r.done).catch(() => true),
+    new Promise((r) => setTimeout(() => r('timeout'), 4000)),
+  ]);
+  assert.equal(ended, true, 'the rotation must close a stream opened with the old password');
+
+  // The old password cannot open a new one, and the new pair can.
+  const refused = await fetch(`http://127.0.0.1:${adminPort}/api/stats/stream`, { headers: { Authorization: oldAuth } });
+  assert.equal(refused.status, 401);
+  await refused.body?.cancel();
+
+  const newAuth = 'Basic ' + Buffer.from('operator:new-passw0rd').toString('base64');
+  const fresh = await openStream(newAuth);
+  await fresh.cancel().catch(() => {});
+});
+
 test('admin API: reads settings, applies changes to enforcement, rejects invalid values', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });

@@ -3,13 +3,33 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
 const Database = require('better-sqlite3');
 
-const { TMP_DIR, makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
+const { TMP_DIR, makeEvent, startRelay, connect, connectUntilWelcome, wait, waitFor, noticesOf } = require('./helpers');
 const { nextAdminPort, setupAdmin } = require('./admin-helpers');
+
+// A relay left behind by an earlier run on one of the fixed test ports would
+// accept the connections and answer for a different database. Prove the ports
+// are free before spawning anything.
+function assertPortFree(port) {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', (err) => {
+      reject(new Error(`port ${port} is already in use (${err.code}) - a relay from an earlier run?`));
+    });
+    probe.listen(port, '127.0.0.1', () => probe.close(() => resolve()));
+  });
+}
+
+// Attach a relay's own diagnostics to a failed assertion: a refused connection
+// or a lease error is otherwise invisible from the metric alone.
+const stderrOf = (label, relay) =>
+  `\n--- ${label} stderr ---\n${(relay.stderr || '').trim() || '(nothing logged)'}`;
 
 test('an older database is migrated and gets stored event sizes', async (t) => {
   const adminPort = nextAdminPort();
@@ -420,7 +440,18 @@ test('admin stats cover connections and buffers from every relay process', { tim
   const dbPath = path.join(TMP_DIR, `shared-stats-${process.pid}-${Date.now()}.db`);
   const adminA = nextAdminPort();
   const adminB = nextAdminPort();
-  const shared = { RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000' };
+  // Both relays share one 127.0.0.1 connection-rate bucket in this database, so
+  // the readiness probes plus the test's clients could drain it and be refused -
+  // which reads exactly like "relay A cannot see relay B's connection". Raise the
+  // bucket out of the way; this test is about stats, not about rate limiting.
+  const shared = {
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+    IP_CONNECT_RATE: '1000',
+    IP_CONNECT_BURST: '1000',
+  };
+  await assertPortFree(7904);
+  await assertPortFree(7905);
   const relayA = await startRelay({ ...shared, ADMIN_PORT: String(adminA) }, { port: 7904, dbPath });
   const relayB = await startRelay({ ...shared, ADMIN_PORT: String(adminB) }, { port: 7905, dbPath });
   t.after(async () => {
@@ -447,26 +478,32 @@ test('admin stats cover connections and buffers from every relay process', { tim
 
   // A connection to relay B must count in relay A's panel, and the peak is
   // shared rather than each process reporting only its own.
-  const clientA = await connect(7904);
-  const clientB = await connect(7905);
+  // A socket only counts once the relay has welcomed it. Accepting the TCP
+  // connection says nothing on its own: the relay can still refuse it
+  // afterwards (global cap, per-IP cap, connection rate) and close it before it
+  // is ever counted as a connection.
+  const clientA = await connectUntilWelcome(7904);
+  const clientB = await connectUntilWelcome(7905);
   assert.equal(
     await waitForMetric(adminA, 'relay_connections', (v) => v === 2), 2,
-    "relay A should count relay B's connection"
+    "relay A should count relay B's connection" + stderrOf('relay A', relayA) + stderrOf('relay B', relayB)
   );
   assert.equal(
     await waitForMetric(adminB, 'relay_connections', (v) => v === 2), 2,
-    "relay B should count relay A's connection"
+    "relay B should count relay A's connection" + stderrOf('relay A', relayA) + stderrOf('relay B', relayB)
   );
   assert.equal(
     await waitForMetric(adminA, 'relay_connections_seen_max', (v) => v >= 2), 2,
-    'the connection peak should be shared between processes'
+    'the connection peak should be shared between processes' +
+      stderrOf('relay A', relayA) +
+      stderrOf('relay B', relayB)
   );
 
   // Closing it must drop the fleet count as seen from the other process.
   clientB.ws.close();
   assert.equal(
     await waitForMetric(adminA, 'relay_connections', (v) => v === 1), 1,
-    "relay A should see relay B's connection close"
+    "relay A should see relay B's connection close" + stderrOf('relay A', relayA) + stderrOf('relay B', relayB)
   );
 
   // Queue a large result set on relay B behind a client that stops reading.
@@ -481,7 +518,7 @@ test('admin stats cover connections and buffers from every relay process', { tim
   );
   assert.equal(stored, true, 'expected every event to be stored');
 
-  const slow = await connect(7905);
+  const slow = await connectUntilWelcome(7905);
   assert.ok(slow.ws._socket, 'expected the underlying TCP socket');
   slow.ws._socket.pause();
   slow.ws.send(JSON.stringify(['REQ', 'cross', { kinds: [1040], limit: 1000 }]));
@@ -489,9 +526,15 @@ test('admin stats cover connections and buffers from every relay process', { tim
   // Relay A has no paused client and no queued events, so a non-zero value for
   // either gauge can only come from relay B's published stats.
   const remoteBuffered = await waitForMetric(adminA, 'relay_ws_send_buffer_bytes', (v) => v > 0);
-  assert.ok(remoteBuffered > 0, "relay A should report relay B's queued send bytes");
+  assert.ok(
+    remoteBuffered > 0,
+    "relay A should report relay B's queued send bytes" + stderrOf('relay A', relayA) + stderrOf('relay B', relayB)
+  );
   const remoteRetained = await waitForMetric(adminA, 'relay_req_retained_bytes', (v) => v > 0);
-  assert.ok(remoteRetained > 0, "relay A should report relay B's retained REQ pages");
+  assert.ok(
+    remoteRetained > 0,
+    "relay A should report relay B's retained REQ pages" + stderrOf('relay A', relayA) + stderrOf('relay B', relayB)
+  );
 
   clientA.ws.close();
   // The peer is paused, so a close handshake would never complete and ws would

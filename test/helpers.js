@@ -67,10 +67,23 @@ async function startRelay(extraEnv = {}, opts = {}) {
   const dbPath = opts.dbPath ?? path.join(TMP_DIR, `test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
   const child = spawn(process.execPath, [DIST_INDEX], {
     env: { ...process.env, PORT: String(opts.port ?? PORT), DB_PATH: dbPath, ...extraEnv },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
-  const relay = { child, dbPath, keepDbFiles: !!opts.keepDbFiles, alive: () => child.exitCode === null };
+  const relay = {
+    child,
+    dbPath,
+    keepDbFiles: !!opts.keepDbFiles,
+    alive: () => child.exitCode === null,
+    // The relay's own diagnostics: a lease or IP-rate error, or a crash, leaves
+    // no trace in a test's assertions unless it is kept here. Capped so a chatty
+    // relay cannot grow the test process without bound.
+    stderr: '',
+  };
   relay.kill = () => killRelay(relay);
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    relay.stderr = (relay.stderr + chunk).slice(-4000);
+  });
 
   // Wait until the server accepts connections.
   await new Promise((resolve, reject) => {
@@ -87,7 +100,8 @@ async function startRelay(extraEnv = {}, opts = {}) {
     }, 100);
     child.once('exit', (code) => {
       clearInterval(poll);
-      reject(new Error(`relay exited early with code ${code}`));
+      const tail = relay.stderr.trim();
+      reject(new Error(`relay exited early with code ${code}${tail ? `\n${tail}` : ''}`));
     });
     setTimeout(() => {
       clearInterval(poll);
@@ -112,14 +126,21 @@ function connect(port = PORT, headers = {}) {
 // cases where a slot must first free up asynchronously.
 async function connectUntilWelcome(port, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
+  // A relay refuses a connection after accepting the socket, with a NOTICE
+  // saying why (max connections, per-IP cap, connection rate). Keeping the last
+  // one turns "never accepted a connection" into the actual reason.
+  let refusal = null;
   while (Date.now() < deadline) {
     const c = await connect(port);
     const welcome = await waitFor(() => c.messages.some((m) => m[0] === 'NOTICE' && m[1].includes('welcome')), 300);
     if (welcome) return c;
+    for (const m of c.messages) if (m[0] === 'NOTICE') refusal = m[1];
     c.ws.close();
     await wait(100);
   }
-  throw new Error(`relay on port ${port} never accepted a connection`);
+  throw new Error(
+    `relay on port ${port} never accepted a connection${refusal ? ` (relay said: ${refusal})` : ''}`
+  );
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));

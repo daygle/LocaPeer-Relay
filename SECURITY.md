@@ -75,15 +75,15 @@ authentication, authorization, or encryption at the relay level:
   connections.
 - **Restrict network access.** Bind the relay behind your proxy or firewall
   and only allow the proxy to reach port 7777.
-- **Keep the admin panel internal.** The admin HTTP server (`ADMIN_PORT`,
-  default 8080) is meant for LAN access only - never publish it through the
-  tunnel or a public proxy. The admin credentials are created on first run
-  and stored scrypt-hashed in the relay database; they can be rotated from
-  the panel's Settings tab, which revokes the old password immediately. The
-  panel is plain HTTP,
-  so restrict it to your trusted LAN. Settings are stored in plaintext in
-  the database, including the Cloudflare tunnel token, so restrict access
-  to the database file and the `tunnel.env` file it writes.
+- **Keep the administrator panel internal.** The administrator HTTP server
+  (`ADMIN_PORT`, default 8080) is meant for LAN access only - never publish it
+  through the tunnel or a public proxy. The administrator credentials are
+  created on first run and stored scrypt-hashed in the relay database; they
+  can be rotated from the panel's Settings tab, which revokes the old password
+  immediately. The panel is plain HTTP, so restrict it to your trusted LAN.
+  Settings are stored in plaintext in the database, including the Cloudflare
+  tunnel token, so restrict access to the database file and the `tunnel.env`
+  file it writes.
 - **Tune the limits for your expected load** (`MAX_SUBS`, `MAX_FILTERS`,
   `MAX_EVENT_TAGS`, `MAX_EVENT_SIZE`, `MAX_FILTER_ARRAY`,
   `MAX_CONNECTIONS`, `MAX_CONNECTIONS_PER_IP`, `IP_CONNECT_RATE`,
@@ -94,17 +94,17 @@ authentication, authorization, or encryption at the relay level:
   `scripts/backup.sh` (safe while the relay is up) on a schedule and copy
   the resulting `backups/` files off the box - restore steps are in the
   README Maintenance section.
-- **Protect the admin login.** Failed logins are throttled per IP (5 strikes
-  then a 15-minute lockout), but the panel is plain HTTP, so keep port
-  `ADMIN_PORT` off the public internet entirely.
+- **Protect the administrator login.** Failed logins are throttled per IP
+  (5 strikes then a 15-minute lockout), but the panel is plain HTTP, so keep
+  port `ADMIN_PORT` off the public internet entirely.
 - **Watch the logs.** Connection open/close and per-client error lines are
   written to stdout; forward them somewhere you can review.
 - **Set event retention.** By default events are stored forever. Use the
-  `RETENTION_DAYS` setting in the admin panel to automatically prune events
-  older than N days, preventing unbounded database growth.
-- **Review the audit log.** The admin panel logs settings changes, login
-  attempts (success and failure), and admin account creation to an audit
-  table in the database. Access via `GET /api/audit` (authenticated).
+  `RETENTION_DAYS` setting in the administrator panel to automatically prune
+  events older than N days, preventing unbounded database growth.
+- **Review the audit log.** The administrator panel logs settings changes,
+  login attempts (success and failure), and administrator account creation to
+  an audit table in the database. Access via `GET /api/audit` (authenticated).
 - **Prometheus metrics are unauthenticated.** The `/metrics` endpoint is
   meant for internal monitoring only. Keep port `ADMIN_PORT` off the public
   internet to prevent metrics leakage.

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LocaPeer Relay Admin</title>
+<title>LocaPeer Relay Administrator</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style nonce="__CSP_NONCE__">
   :root {
@@ -60,6 +60,10 @@
   }
   .nav .tab:hover { color: var(--text); background: rgba(91, 124, 250, 0.08); }
   .nav .tab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+  /* A section heading with controls beside it, so the control is not announced
+     as part of the heading text. */
+  .section-head { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .section-head h2 { margin: 0; }
   .banner {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -82,6 +86,18 @@
   .card:hover { border-color: var(--border-strong); }
   .card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; font-weight: 600; }
   .card .v { font-size: 26px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  /* Status values (the tunnel) are words, not numbers: keep them at text size
+     on one line so they do not wrap inside the card. */
+  .card .v.status {
+    font-size: 15px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 31px;
+    letter-spacing: 0;
+  }
+  .card .v.status .dot-ok, .card .v.status .dot-off { font-size: 9px; }
   section {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -119,7 +135,41 @@
   input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91, 124, 250, 0.18); }
   .row { display: flex; gap: 8px; align-items: center; }
   .row input { flex: 1; }
+  /* On/off settings: a switch in place of a 1/0 number box. */
+  .switch { display: inline-flex; align-items: center; gap: 10px; }
+  .switch input {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 40px;
+    height: 22px;
+    margin: 0;
+    padding: 0;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border-strong);
+    position: relative;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease;
+  }
+  .switch input::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform .15s ease, background .15s ease;
+  }
+  .switch input:checked { background: rgba(91, 124, 250, 0.32); border-color: var(--accent); }
+  .switch input:checked::after { transform: translateX(18px); background: var(--accent); }
+  .switch .state { font-size: 13px; font-weight: 550; color: var(--muted); }
   .actions { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
+  /* An empty status chip must not leave a blank pill behind. */
+  .toast:empty { padding: 0; }
+  /* A refused value is explained under the control it was typed in. */
+  .field-err { color: var(--danger); margin: 6px 0 0; font-size: 13px; }
   button {
     background: var(--accent);
     color: #fff;
@@ -137,6 +187,8 @@
   button.secondary:hover { background: #37415a; }
   button.link { background: none; color: var(--muted); padding: 6px 10px; font-weight: 500; }
   button.link:hover { color: var(--text); background: none; }
+  /* The accent fill hides the browser's default ring, so draw one. */
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .toast { font-size: 13px; padding: 8px 12px; border-radius: 8px; }
   .toast.ok { background: rgba(123, 216, 143, 0.12); color: var(--accent-2); }
   .toast.err { background: rgba(224, 84, 107, 0.14); color: var(--danger); }
@@ -158,7 +210,12 @@
   .bans-table td { padding: 9px 10px 9px 0; border-top: 1px solid var(--border); vertical-align: middle; }
   .bans-table td.ip { font-family: var(--mono); white-space: nowrap; }
   .bans-table td.nowrap { white-space: nowrap; }
-  @media (max-width: 560px) { .bans-table .wide { display: none; } }
+  @media (max-width: 560px) {
+    .bans-table .wide { display: none; }
+    body { padding: 20px 14px 36px; }
+    .auth-card { padding: 22px 18px; margin-top: 4vh; }
+    .actions { flex-wrap: wrap; }
+  }
   .lead { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
   .bans-table button { padding: 5px 12px; font-size: 12px; }
   .table-scroll { overflow-x: auto; }
@@ -184,28 +241,32 @@
   <div id="auth-view"></div>
 
   <div id="panel-view" class="hidden">
-    <div class="nav">
-      <button class="tab active" data-view="dashboard">Dashboard</button>
-      <button class="tab" data-view="bans">Bans</button>
-      <button class="tab" data-view="settings">Settings</button>
-    </div>
+    <nav class="nav" aria-label="Panel sections">
+      <button class="tab active" type="button" data-view="dashboard" aria-current="page">Dashboard</button>
+      <button class="tab" type="button" data-view="bans">Bans</button>
+      <button class="tab" type="button" data-view="settings">Settings</button>
+    </nav>
     <div id="dashboard-view">
       <div class="banner">
-        Admin panel - internal access only. Do not expose this port publicly (do not add it to the
+        Administrator panel - internal access only. Do not expose this port publicly (do not add it to the
         Cloudflare tunnel or a public reverse proxy). Settings apply immediately, except the tunnel
         token, which takes effect after a <code>docker compose restart cloudflared</code>.
       </div>
       <div class="stats" id="stats"></div>
       <section>
         <h2>Connections Over Time <span class="chip" id="history-current"></span></h2>
-        <canvas id="history"></canvas>
+        <canvas id="history" role="img" aria-label="Connections over the last 10 minutes"></canvas>
       </section>
     </div>
     <div id="bans-view" class="hidden">
       <section>
-        <h2>Banned IPs <span class="chip" id="bans-count">0</span><span class="spacer"></span><button class="secondary" id="bans-refresh">Refresh</button></h2>
+        <div class="section-head">
+          <h2>Banned IPs <span class="chip" id="bans-count">0</span></h2>
+          <span class="spacer"></span>
+          <button class="secondary" type="button" id="bans-refresh">Refresh</button>
+        </div>
         <div class="table-scroll" id="bans-list"><p class="empty">Loading…</p></div>
-        <span id="bans-toast" class="toast"></span>
+        <span id="bans-toast" class="toast" role="status"></span>
       </section>
       <section>
         <h2>Firewall Block List</h2>
@@ -219,32 +280,39 @@
       </section>
     </div>
     <div id="settings-view" class="hidden">
+      <div class="section-head">
+        <h2>Settings</h2>
+        <span class="spacer"></span>
+        <span id="toast" class="toast" role="status"></span>
+      </div>
+      <p class="lead">Changes save automatically as you edit them.</p>
       <div id="settings"></div>
       <section>
-        <h2>Admin Account</h2>
+        <h2>Administrator Account</h2>
         <p class="lead">Change the username and password for this panel. The change applies immediately and the old password stops working.</p>
-        <div class="field">
-          <label for="acct-user">New username</label>
-          <input id="acct-user" type="text" autocomplete="username">
-        </div>
-        <div class="field">
-          <label for="acct-pass">New password</label>
-          <input id="acct-pass" type="password" autocomplete="new-password">
-        </div>
-        <div class="field">
-          <label for="acct-pass2">Confirm new password</label>
-          <input id="acct-pass2" type="password" autocomplete="new-password">
-        </div>
-        <div class="actions">
-          <button id="acct-save">Update Credentials</button>
-          <span id="acct-toast" class="toast"></span>
-        </div>
+        <form id="acct-form" novalidate>
+          <div class="field">
+            <label for="acct-user">New Username</label>
+            <input id="acct-user" type="text" autocomplete="username">
+            <p class="help">3-64 characters. Used to sign in to this panel.</p>
+          </div>
+          <div class="field">
+            <label for="acct-pass">New Password</label>
+            <input id="acct-pass" type="password" autocomplete="new-password">
+            <p class="help">At least 8 characters. Takes effect on the next request.</p>
+          </div>
+          <div class="field">
+            <label for="acct-pass2">Confirm New Password</label>
+            <input id="acct-pass2" type="password" autocomplete="new-password">
+            <p class="help">Must match the new password above.</p>
+          </div>
+          <div class="actions">
+            <button id="acct-save" type="submit">Update Credentials</button>
+            <span id="acct-toast" class="toast" role="status"></span>
+          </div>
+        </form>
       </section>
-      <div class="actions">
-        <button id="save">Save Settings</button>
-        <span id="toast" class="toast"></span>
-      </div>
-      <footer>Settings are stored in the relay database and override environment defaults. The admin account is created on first login and also lives in the database.</footer>
+      <footer>Settings are stored in the relay database and override environment defaults. The administrator account is created on first login and also lives in the database.</footer>
     </div>
   </div>
 </div>
@@ -261,13 +329,25 @@ function authHeader() {
   const token = creds || storedCreds();
   return token ? { Authorization: 'Basic ' + token } : {};
 }
+function basicAuth(username, password) {
+  return 'Basic ' + btoa(unescape(encodeURIComponent(username + ':' + password)));
+}
 function setCreds(username, password) {
-  creds = btoa(unescape(encodeURIComponent(username + ':' + password)));
+  creds = basicAuth(username, password).slice('Basic '.length);
   sessionStorage.setItem(STORAGE_KEY, creds);
 }
 function clearCreds() {
   creds = null;
   sessionStorage.removeItem(STORAGE_KEY);
+}
+
+// The session is gone: stop the live stream, drop the stored pair and show the
+// login form, so a 401 always recovers the same way and the panel cannot keep
+// running against a dead session.
+function onUnauthorized() {
+  stopStatsStream();
+  clearCreds();
+  showLogin('Session expired - log in again.');
 }
 
 class AuthError extends Error {}
@@ -277,7 +357,9 @@ async function api(path, opts = {}) {
   const res = await fetch(path, Object.assign({}, opts, { headers }));
   const body = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    clearCreds();
+    // Every caller has to recover the same way, so it happens here instead of
+    // in each view; the error is still thrown so the caller stops working.
+    onUnauthorized();
     throw new AuthError(body.error || 'unauthorized');
   }
   if (!res.ok) {
@@ -287,38 +369,49 @@ async function api(path, opts = {}) {
   return body;
 }
 
+// Every interpolation of this sits inside a double-quoted attribute or text
+// node; the single quote is escaped too so a later single-quoted attribute
+// cannot silently become an injection point.
 function esc(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // ---------------------------------------------------------------- auth views
 function showAuth(title, blurb, fieldsHtml, submitLabel, onsubmit) {
   const view = $('auth-view');
+  // A real form: Enter submits natively, password managers can associate the
+  // fields, and the error text is announced (role=alert) when it appears.
   view.innerHTML = `
-    <div class="auth-card">
+    <form class="auth-card" novalidate>
       <h2>${esc(title)}</h2>
       <p>${esc(blurb)}</p>
       ${fieldsHtml}
-      <div class="actions"><button id="auth-submit">${esc(submitLabel)}</button></div>
-      <p class="err" id="auth-err"></p>
-    </div>`;
-  $('auth-submit').addEventListener('click', () => {
+      <div class="actions"><button type="submit" id="auth-submit">${esc(submitLabel)}</button></div>
+      <p class="err" id="auth-err" role="alert"></p>
+    </form>`;
+  view.querySelector('form').addEventListener('submit', (e) => {
+    e.preventDefault();
     $('auth-err').textContent = '';
     onsubmit();
   });
-  for (const input of view.querySelectorAll('input')) {
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('auth-submit').click(); });
-  }
   $('panel-view').classList.add('hidden');
+  // Log Out belongs to the panel, not to the login screen it returns to.
+  $('logout').classList.add('hidden');
   view.classList.remove('hidden');
+  const first = view.querySelector('input');
+  if (first) first.focus();
 }
 
 function showSetup() {
-  showAuth('Create Admin Account',
-    'This is the first run of the admin panel. Choose a username and a strong password. The credentials are stored (hashed) in the relay database, not in any environment file.',
+  showAuth('Create Administrator Account',
+    'This is the first run of the administrator panel. Choose a username and a strong password. The credentials are stored (hashed) in the relay database, not in any environment file.',
     `<div class="field"><label for="su-user">Username</label><input id="su-user" type="text" autocomplete="username"></div>
      <div class="field"><label for="su-pass">Password</label><input id="su-pass" type="password" autocomplete="new-password"></div>
-     <div class="field"><label for="su-pass2">Confirm password</label><input id="su-pass2" type="password" autocomplete="new-password"></div>`,
+     <div class="field"><label for="su-pass2">Confirm Password</label><input id="su-pass2" type="password" autocomplete="new-password"></div>`,
     'Create Account',
     async () => {
       const username = $('su-user').value.trim();
@@ -346,19 +439,32 @@ function showSetup() {
 }
 
 function showLogin(message) {
-  showAuth('Admin Login',
-    'Enter the admin credentials created on first setup.',
+  showAuth('Administrator Login',
+    'Enter the administrator credentials created on first setup.',
     `<div class="field"><label for="li-user">Username</label><input id="li-user" type="text" autocomplete="username"></div>
      <div class="field"><label for="li-pass">Password</label><input id="li-pass" type="password" autocomplete="current-password"></div>`,
     'Log In',
     async () => {
-      setCreds($('li-user').value.trim(), $('li-pass').value);
+      const username = $('li-user').value.trim();
+      const password = $('li-pass').value;
       try {
-        await api('/api/stats');
+        // Probe with the entered pair without storing it: a rejected attempt
+        // (wrong password, or the address locked out) must not leave the wrong
+        // credentials behind for the next page load to replay.
+        const res = await fetch('/api/stats', { headers: { Authorization: basicAuth(username, password) } });
+        if (res.status === 401) {
+          $('auth-err').textContent = 'Invalid username or password.';
+          return;
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          $('auth-err').textContent = body.error || ('Login failed (' + res.status + ')');
+          return;
+        }
+        setCreds(username, password);
         enterPanel();
       } catch (e) {
-        if (e instanceof AuthError) $('auth-err').textContent = 'Invalid username or password.';
-        else $('auth-err').textContent = 'Login failed: ' + e.message;
+        $('auth-err').textContent = 'Login failed: ' + e.message;
       }
     });
   if (message) $('auth-err').textContent = message;
@@ -387,7 +493,7 @@ function renderStats(s) {
   if (s.tunnel && s.tunnel.configured) {
     tunnelHtml = '<span class="dot-ok">&#9679;</span> Configured';
   } else {
-    tunnelHtml = '<span class="dot-off">&#9679;</span> Not configured';
+    tunnelHtml = '<span class="dot-off">&#9679;</span> Not set';
   }
   $('stats').innerHTML = [
     ['Active connections', s.connections],
@@ -395,12 +501,12 @@ function renderStats(s) {
     ['Events stored', s.events],
     ['Database size', fmtBytes(s.dbSizeBytes)],
     ['Uptime', fmtUptime(s.uptimeSeconds)],
-    ['Tunnel', tunnelHtml],
+    ['Tunnel', tunnelHtml, ' status'],
     ['Banned IPs', s.bansActive ?? 0],
     ['Free pages', s.dbFreePages ?? 0],
     ['Space reclaimed', fmtBytes(s.dbReclaimedBytes ?? 0)],
-  ].map(([k, v], i) =>
-    '<div class="card"><div class="k">' + k + '</div><div class="v"' + (i === 4 ? ' id="stat-uptime"' : '') + '>' + v + '</div></div>'
+  ].map(([k, v, cls], i) =>
+    '<div class="card"><div class="k">' + k + '</div><div class="v' + (cls || '') + '"' + (i === 4 ? ' id="stat-uptime"' : '') + '>' + v + '</div></div>'
   ).join('');
   pushSample(s.connections);
 }
@@ -418,7 +524,10 @@ function pushSample(connections, t) {
   HISTORY.push({ t, connections });
   while (HISTORY.length && t - HISTORY[0].t > HISTORY_WINDOW_MS) HISTORY.shift();
   if (HISTORY.length > 720) HISTORY.splice(0, HISTORY.length - 720);
-  drawHistory();
+  // A hidden canvas has no width: drawing then falls back to a nominal size and
+  // costs a frame every second while another tab is open. Switching back to the
+  // dashboard redraws at the real width.
+  if (!$('dashboard-view').classList.contains('hidden')) drawHistory();
 }
 
 function niceCeil(n) {
@@ -450,6 +559,9 @@ function drawHistory() {
   const chip = $('history-current');
   const last = HISTORY.length ? HISTORY[HISTORY.length - 1].connections : 0;
   if (chip) chip.textContent = last + ' active';
+  // The chart is a picture: give assistive technology the value in words.
+  canvas.setAttribute('aria-label', last + ' active connection' + (last === 1 ? '' : 's') +
+    ' over the last ' + Math.round(HISTORY_WINDOW_MS / 60000) + ' minutes');
 
   const padL = 8, padR = 8, padT = 10, padB = 20;
   const w = cssWidth - padL - padR;
@@ -550,8 +662,7 @@ async function startStatsStream() {
       const res = await fetch('/api/stats/stream', { headers: authHeader(), signal: ac.signal });
       if (ac.signal.aborted) return;
       if (res.status === 401) {
-        clearCreds();
-        showLogin('Session expired - log in again.');
+        onUnauthorized();
         return;
       }
       if (!res.ok || !res.body) throw new Error('stats stream failed (' + res.status + ')');
@@ -593,33 +704,58 @@ setInterval(() => {
   pushSample(last);
 }, 1000);
 
+// Boolean settings are stored as "1"/"0" and read back as an integer; a value
+// that is not an integer falls back to the definition's default (on).
+function settingIsOn(value) {
+  const n = Number(value);
+  return Number.isInteger(n) ? n !== 0 : true;
+}
+
 async function loadSettings() {
   const data = await api('/api/settings');
   defs = data.defs;
+  // What the server already holds, so an untouched field is never re-sent, and
+  // nothing is left pending from the previous render.
+  savedValues = Object.assign({}, data.values);
+  failedSettings.clear();
   const groups = {};
   for (const def of data.defs) {
     (groups[def.group] || (groups[def.group] = [])).push(def);
   }
-  $('settings').innerHTML = Object.entries(groups).map(([group, list]) => `
+  // The secret fields are password inputs; inside a form the browser treats
+  // them as credentials for autofill purposes instead of warning about them,
+  // and Enter cannot accidentally submit (there is no submit button).
+  $('settings').innerHTML = '<form class="settings-form" novalidate>' + Object.entries(groups).map(([group, list]) => `
     <section>
       <h2>${esc(group)}</h2>
       ${list.map((def) => {
+        const raw = data.values[def.key] ?? '';
         const type = def.kind === 'int' ? 'number' : (def.secret ? 'password' : 'text');
         const range = def.min != null ? ` min="${def.min}" max="${def.max}"` : '';
         const toggle = def.secret ? `<button type="button" class="secondary" data-toggle="${def.key}">Show</button>` : '';
         const help = def.help ? `<p class="help">${esc(def.help)}</p>` : '';
         const apply = def.applyNote ? `<p class="help">Applies after: <code>${esc(def.applyNote)}</code></p>` : '';
+        // An on/off setting is a switch, not a "1"/"0" box; the value it
+        // stores stays "1"/"0" because that is what the relay reads.
+        const control = def.bool
+          ? `<span class="switch">
+              <input id="f-${def.key}" type="checkbox" role="switch" data-switch="${def.key}"${settingIsOn(raw) ? ' checked' : ''}>
+              <span class="state" data-state="${def.key}" aria-hidden="true">${settingIsOn(raw) ? 'On' : 'Off'}</span>
+            </span>`
+          : `<div class="row">
+              <input id="f-${def.key}" type="${type}"${range}${def.secret ? ' autocomplete="new-password"' : ''} value="${esc(raw)}">
+              ${toggle}
+            </div>`;
         return `
           <div class="field" data-key="${def.key}">
             <label for="f-${def.key}">${esc(def.label)}</label>
-            <div class="row">
-              <input id="f-${def.key}" type="${type}"${range} value="${esc(data.values[def.key] ?? '')}">
-              ${toggle}
-            </div>
+            ${control}
+            <p class="help field-err" data-err="${def.key}" hidden></p>
             ${help}${apply}
           </div>`;
       }).join('')}
-    </section>`).join('');
+    </section>`).join('') + '</form>';
+  $('settings').querySelector('form').addEventListener('submit', (e) => e.preventDefault());
 
   for (const btn of document.querySelectorAll('[data-toggle]')) {
     btn.addEventListener('click', () => {
@@ -629,6 +765,21 @@ async function loadSettings() {
       btn.textContent = show ? 'Hide' : 'Show';
     });
   }
+  for (const box of document.querySelectorAll('[data-switch]')) {
+    const state = document.querySelector('[data-state="' + box.dataset.switch + '"]');
+    const sync = () => { if (state) state.textContent = box.checked ? 'On' : 'Off'; };
+    box.addEventListener('change', sync);
+    sync();
+  }
+  // One listener per field, on the event that means "this edit is committed".
+  for (const def of defs) {
+    const input = $('f-' + def.key);
+    if (!input) continue;
+    input.addEventListener('change', () => saveSetting(def));
+  }
+  // The ban list URL embeds a settings field, so refresh it once the settings
+  // exist: opening Bans first used to render the URL without its token.
+  renderBanlistUrl();
 }
 
 // ------------------------------------------------------------------- bans
@@ -639,16 +790,26 @@ function fmtRemaining(ms) {
   return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
 }
 
-function bansToast(msg, ok) {
-  const el = $('bans-toast');
+// One toast routine for the three places that report an outcome (settings,
+// bans, credentials): the same lifetime everywhere, and a message cannot sit on
+// screen forever because it was raised in a section nobody re-rendered.
+const toastTimers = new WeakMap();
+function toastInto(el, msg, ok) {
+  if (!el) return;
   el.className = 'toast ' + (ok ? 'ok' : 'err');
   el.textContent = msg;
-  setTimeout(() => { el.className = 'toast'; el.textContent = ''; }, 5000);
+  const prev = toastTimers.get(el);
+  if (prev) clearTimeout(prev);
+  toastTimers.set(el, setTimeout(() => {
+    el.className = 'toast';
+    el.textContent = '';
+  }, 6000));
 }
 
+// The URL must carry the token the relay actually holds: an unsaved or refused
+// token would 401 the download, so the field's text is not the source here.
 function renderBanlistUrl() {
-  const tokenInput = $('f-BANLIST_TOKEN');
-  const token = tokenInput ? tokenInput.value.trim() : '';
+  const token = String(savedValues.BANLIST_TOKEN ?? '').trim();
   $('banlist-url').textContent = location.origin + '/api/banlist.txt' + (token ? '?token=' + encodeURIComponent(token) : '');
 }
 
@@ -672,7 +833,7 @@ async function loadBans() {
             <td class="wide">${esc(b.strikes)}</td>
             <td class="wide">${esc(b.banCount)}</td>
             <td class="nowrap">${esc(fmtRemaining(b.expiresAt - now))}</td>
-            <td><button class="secondary" data-unban="${esc(b.ip)}">Unban</button></td>
+            <td><button class="secondary" type="button" data-unban="${esc(b.ip)}">Unban</button></td>
           </tr>`).join('')}
         </tbody>
       </table>`;
@@ -688,60 +849,111 @@ async function loadBans() {
       });
     }
   } catch (e) {
-    if (e instanceof AuthError) { showLogin('Session expired - log in again.'); return; }
+    if (e instanceof AuthError) return; // api() has already shown the login
     $('bans-list').innerHTML = '<p class="empty">Failed to load bans: ' + esc(e.message) + '</p>';
   }
 }
 
 $('bans-refresh').addEventListener('click', loadBans);
 
-let toastTimer = null;
-function toast(msg, ok) {
-  const el = $('toast');
-  el.className = 'toast ' + (ok ? 'ok' : 'err');
-  el.textContent = msg;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = 'toast'; el.textContent = ''; }, 6000);
+const toast = (msg, ok) => toastInto($('toast'), msg, ok);
+const bansToast = (msg, ok) => toastInto($('bans-toast'), msg, ok);
+
+// Settings save themselves on the field's native change event - the moment the
+// browser treats an edit as committed (blur or Enter for text and numbers, the
+// click for a switch). Each edit is its own small PUT, so one invalid field
+// cannot block an unrelated one, and there is no page-level Save button.
+let savedValues = {};
+// Fields the relay refused. They stay marked and are retried when the view
+// changes or the panel gets focus back, so a rejected value is not stranded.
+const failedSettings = new Set();
+
+function settingValue(def) {
+  const input = $('f-' + def.key);
+  if (!input) return null;
+  // A switch stores "1"/"0" like the int the relay reads; .value would be "on".
+  return def.bool ? (input.checked ? '1' : '0') : input.value;
 }
 
-$('save').addEventListener('click', async () => {
-  const values = {};
-  for (const def of defs) {
-    values[def.key] = $('f-' + def.key).value;
+// Explain a refused value where it was typed, not only in a toast that expires.
+function setFieldError(key, message) {
+  const input = $('f-' + key);
+  const slot = document.querySelector('[data-err="' + key + '"]');
+  if (input) input.classList.toggle('err-field', Boolean(message));
+  if (slot) {
+    slot.textContent = message || '';
+    slot.hidden = !message;
+  }
+}
+
+// Retry everything the relay refused. Called when the view changes and when
+// the panel gets focus back, so a rejected value is not stranded until the
+// field is edited again.
+async function retryFailedSettings() {
+  if (failedSettings.size === 0) return;
+  const retries = defs.filter((def) => failedSettings.has(def.key));
+  await Promise.all(retries.map((def) => saveSetting(def, { retry: true })));
+  if (failedSettings.size > 0) toast('Some settings are still not saved', false);
+}
+
+function markSettingSaved(key) {
+  failedSettings.delete(key);
+  setFieldError(key, '');
+}
+
+function markSettingFailed(key, message, opts) {
+  failedSettings.add(key);
+  setFieldError(key, message);
+  // A batch retry reports once in the header instead of toasting per field.
+  if (!opts.retry) toast('Not saved: ' + message, false);
+}
+
+async function saveSetting(def, opts = {}) {
+  const key = def.key;
+  const value = settingValue(def);
+  if (value === null) return;
+  // An int field is empty for a moment while it is retyped; the relay would
+  // reject "" with a range error, so wait for a real number. A message already
+  // on screen stays there until a value is accepted.
+  if (def.kind === 'int' && value.trim() === '') return;
+  // Back to what the relay already holds: nothing to send, and any message has
+  // stopped being true. This is how reverting a rejected edit clears it.
+  if (value.trim() === String(savedValues[key] ?? '').trim()) {
+    markSettingSaved(key);
+    return;
   }
   try {
     const res = await fetch('/api/settings', {
       method: 'PUT',
       headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader()),
-      body: JSON.stringify({ values }),
+      body: JSON.stringify({ values: { [key]: value } }),
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 401) {
-      clearCreds();
-      showLogin('Session expired - log in again.');
+      onUnauthorized();
       return;
     }
     if (!res.ok) {
-      for (const key of Object.keys(body.errors || {})) {
-        const f = $('f-' + key);
-        if (f) f.classList.add('err-field');
-      }
-      const first = Object.values(body.errors || {})[0];
-      toast('Error: ' + (first || res.statusText), false);
+      const message = (body.errors && body.errors[key]) || body.error || res.statusText;
+      markSettingFailed(key, message, opts);
       return;
     }
-    toast('Settings saved.', true);
+    savedValues[key] = value;
+    // The Bans tab renders this URL, so it follows the token that was accepted.
+    if (key === 'BANLIST_TOKEN') renderBanlistUrl();
+    // Only clear the message if the field still holds the saved value: an edit
+    // made while this request was in flight schedules a save of its own.
+    const current = settingValue(def);
+    if (current !== null && current.trim() === value.trim()) markSettingSaved(key);
+    toast('Saved', true);
   } catch (e) {
-    toast('Error: ' + e.message, false);
+    markSettingFailed(key, e.message, opts);
   }
-});
+}
 
-$('acct-save').addEventListener('click', async () => {
-  const el = $('acct-toast');
-  const say = (msg, ok) => {
-    el.className = 'toast ' + (ok ? 'ok' : 'err');
-    el.textContent = msg;
-  };
+$('acct-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const say = (msg, ok) => toastInto($('acct-toast'), msg, ok);
   const username = $('acct-user').value.trim();
   const password = $('acct-pass').value;
   if (password !== $('acct-pass2').value) {
@@ -756,8 +968,7 @@ $('acct-save').addEventListener('click', async () => {
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 401) {
-      clearCreds();
-      showLogin('Session expired - log in again.');
+      onUnauthorized();
       return;
     }
     if (!res.ok) {
@@ -767,6 +978,10 @@ $('acct-save').addEventListener('click', async () => {
     }
     // Keep the panel authenticated with the new credentials.
     setCreds(username, password);
+    // The relay has just closed every open stats stream, including ours. Reopen
+    // it now with the new pair instead of leaving the dashboard idle until the
+    // reconnect timer fires.
+    startStatsStream();
     $('acct-user').value = '';
     $('acct-pass').value = '';
     $('acct-pass2').value = '';
@@ -780,7 +995,15 @@ $('acct-save').addEventListener('click', async () => {
 // so the chart and header stay current when you switch back.
 for (const tab of document.querySelectorAll('.tab')) {
   tab.addEventListener('click', () => {
-    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t === tab);
+    // Every view change is a chance to retry what the relay refused; a refusal
+    // that arrives just after leaving is caught on the way back.
+    retryFailedSettings();
+    for (const t of document.querySelectorAll('.tab')) {
+      const on = t === tab;
+      t.classList.toggle('active', on);
+      if (on) t.setAttribute('aria-current', 'page');
+      else t.removeAttribute('aria-current');
+    }
     $('dashboard-view').classList.toggle('hidden', tab.dataset.view !== 'dashboard');
     $('settings-view').classList.toggle('hidden', tab.dataset.view !== 'settings');
     $('bans-view').classList.toggle('hidden', tab.dataset.view !== 'bans');
@@ -789,17 +1012,30 @@ for (const tab of document.querySelectorAll('.tab')) {
   });
 }
 
+// Coming back to the panel is the moment to retry a value the relay refused
+// while it was in the background.
+document.addEventListener('visibilitychange', retryFailedSettings);
+window.addEventListener('focus', retryFailedSettings);
+
 function enterPanel() {
   $('auth-view').classList.add('hidden');
   $('panel-view').classList.remove('hidden');
   $('logout').classList.remove('hidden');
   // Always land on the dashboard after login/setup.
-  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.view === 'dashboard');
+  for (const t of document.querySelectorAll('.tab')) {
+    const on = t.dataset.view === 'dashboard';
+    t.classList.toggle('active', on);
+    if (on) t.setAttribute('aria-current', 'page');
+    else t.removeAttribute('aria-current');
+  }
   $('dashboard-view').classList.remove('hidden');
   $('settings-view').classList.add('hidden');
   $('bans-view').classList.add('hidden');
   $('version').textContent = '';
-  loadSettings().catch((e) => toast(e instanceof AuthError ? 'Please log in.' : 'Failed to load settings: ' + e.message, false));
+  loadSettings().catch((e) => {
+    if (e instanceof AuthError) return; // api() has already shown the login
+    toast('Failed to load settings: ' + e.message, false);
+  });
   startStatsStream();
 }
 
@@ -819,11 +1055,15 @@ async function init() {
         await api('/api/stats');
         enterPanel();
         return;
-      } catch (e) { /* fall through to login */ }
+      } catch (e) {
+        // api() has already cleared the stored pair and shown the login when it
+        // was rejected; a network failure falls through to the login form.
+        if (e instanceof AuthError) return;
+      }
     }
     showLogin();
   } catch (e) {
-    showLogin('Cannot reach the admin API: ' + e.message);
+    showLogin('Cannot reach the administrator API: ' + e.message);
   }
 }
 

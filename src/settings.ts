@@ -18,6 +18,9 @@ export interface SettingDef {
   help?: string;
   secret?: boolean;
   applyNote?: string;
+  // On/off setting: the panel renders a switch instead of a 1/0 number field.
+  // The stored value is still "1"/"0", which is what kind 'int' validates.
+  bool?: boolean;
 }
 
 export const SETTING_DEFS: SettingDef[] = [
@@ -38,7 +41,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 10000,
     group: 'Connections',
-    label: 'Max Connections per IP',
+    label: 'Max Connections Per IP',
     help: 'Concurrent connections allowed from a single address.',
   },
   {
@@ -48,7 +51,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100000,
     group: 'Connections',
-    label: 'New Connections per Second per IP',
+    label: 'New Connections Per Second Per IP',
     help: 'Token refill rate for new connection attempts from one address.',
   },
   {
@@ -58,7 +61,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100000,
     group: 'Connections',
-    label: 'New Connection Burst per IP',
+    label: 'New Connection Burst Per IP',
     help: 'How many new connections an address may open at once before throttling starts.',
   },
   {
@@ -68,7 +71,8 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 0,
     max: 1,
     group: 'Connections',
-    label: 'Trust CF-Connecting-IP (1 = on, 0 = off)',
+    label: 'Trust CF-Connecting-IP',
+    bool: true,
     help: 'Use the client address Cloudflare passes in the CF-Connecting-IP header for the per-IP limits. Only honoured when the connection comes from a loopback or private address (e.g. the cloudflared container), so internet clients cannot spoof it. Without it, all clients behind the tunnel share one address and one set of per-IP limits.',
   },
   {
@@ -78,7 +82,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100000,
     group: 'Rate Limiting',
-    label: 'Messages per Second per Connection',
+    label: 'Messages Per Second Per Connection',
     help: 'Token refill rate for inbound messages on one connection.',
   },
   {
@@ -88,7 +92,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100000,
     group: 'Rate Limiting',
-    label: 'Message Burst per Connection',
+    label: 'Message Burst Per Connection',
     help: 'How many messages a connection may send at once before throttling starts. A connection that keeps sending past the burst is disconnected after max(10, this value) consecutive throttled messages, which counts as message flooding (5 auto-ban strikes).',
   },
   {
@@ -98,7 +102,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 1000000,
     group: 'Rate Limiting',
-    label: 'Events per Author per Window',
+    label: 'Events Per Author Per Window',
     help: 'How many events one author key may publish within the window, counted across every connection, address and relay process sharing this database, so spreading a flood over many IPs does not multiply the allowance. Later events are refused with OK false "rate-limited:". Kind-5 deletions are exempt so an author can always retract events.',
   },
   {
@@ -118,7 +122,8 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 0,
     max: 1,
     group: 'Auto-Ban',
-    label: 'Auto-Ban Misbehaving IPs (1 = on, 0 = off)',
+    label: 'Auto-Ban Misbehaving IPs',
+    bool: true,
     help: 'Ban an IP that keeps sending invalid or badly signed events, malformed messages, floods messages until the relay disconnects it, or opens connections too fast. Loopback and private addresses are never banned.',
   },
   {
@@ -158,7 +163,7 @@ export const SETTING_DEFS: SettingDef[] = [
     group: 'Auto-Ban',
     label: 'Ban List Token (Optional)',
     secret: true,
-    help: 'If set, the plain-text ban list at /api/banlist.txt requires ?token=<this value>. Leave empty to serve it to anyone who can reach the admin port.',
+    help: 'If set, the plain-text ban list at /api/banlist.txt requires ?token=<this value>. Leave empty to serve it to anyone who can reach the administrator panel.',
   },
   {
     key: 'MAX_SUBS',
@@ -167,7 +172,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 1000,
     group: 'Events & Queries',
-    label: 'Max Subscriptions per Connection',
+    label: 'Max Subscriptions Per Connection',
   },
   {
     key: 'MAX_FILTERS',
@@ -176,7 +181,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100,
     group: 'Events & Queries',
-    label: 'Max Filters per REQ',
+    label: 'Max Filters Per REQ',
   },
   {
     key: 'MAX_EVENT_TAGS',
@@ -185,7 +190,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 100000,
     group: 'Events & Queries',
-    label: 'Max Tags per Event',
+    label: 'Max Tags Per Event',
   },
   {
     key: 'MAX_FILTER_ARRAY',
@@ -194,7 +199,7 @@ export const SETTING_DEFS: SettingDef[] = [
     min: 1,
     max: 10000,
     group: 'Events & Queries',
-    label: 'Max Values per Filter Array',
+    label: 'Max Values Per Filter Array',
     help: 'Caps ids, authors, kinds and #tag arrays in REQ filters.',
   },
   {

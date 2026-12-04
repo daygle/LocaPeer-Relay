@@ -614,10 +614,11 @@ export function* iterateEventPages(
 // ---------------------------------------------------------------------------
 // NIP-09 event deletion
 //
-// A kind-5 event deletes the events its "e" tags reference, but only those
-// signed by the same pubkey. The kind-5 event itself is kept (LocaPeer
-// replays deletions to devices that were offline when they were sent), and a
-// deleted event re-published later is refused.
+// A kind-5 event deletes the events its "e" tags reference and the addresses
+// its "a" tags reference, but only those signed by the same pubkey. The kind-5
+// event itself is kept (LocaPeer replays deletions to devices that were offline
+// when they were sent), a deleted event re-published later is refused, and a
+// deletion request against another deletion request has no effect.
 // ---------------------------------------------------------------------------
 
 export const DELETION_KIND = 5;
@@ -625,18 +626,76 @@ export const DELETION_KIND = 5;
 const deleteReferencedEvent = db.prepare(
   `DELETE FROM events WHERE id = ? AND pubkey = ? AND kind != ${DELETION_KIND}`
 );
+// NIP-09: an "a" tag covers every version of the address up to the deletion
+// request's own created_at, so a newer version can be published afterwards. A
+// kind without addresses (0 and 3, and 10000-39999, have them; nothing else
+// does) is passed a null identifier and matches no d tag at all.
+const deleteReferencedAddress = db.prepare(`
+  DELETE FROM events WHERE id IN (
+    SELECT e.id FROM events e
+    LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
+    WHERE e.kind = ? AND e.pubkey = ? AND e.created_at <= ? AND e.kind != ${DELETION_KIND}
+      AND (? IS NULL OR COALESCE(t.value, '') = ?)
+  )
+`);
 const eventExistsStmt = db.prepare('SELECT 1 FROM events WHERE id = ?');
 const deletionExists = db.prepare(`
   SELECT 1 FROM tags t JOIN events e ON e.id = t.event_id
   WHERE t.name = 'e' AND t.value = ? AND e.kind = ${DELETION_KIND} AND e.pubkey = ?
   LIMIT 1
 `);
+// The address in the tag names its own pubkey, so matching the value already
+// proves the address belongs to the deleting author; created_at bounds which
+// versions of it count.
+const addressDeletionExists = db.prepare(`
+  SELECT 1 FROM tags t JOIN events e ON e.id = t.event_id
+  WHERE t.name = 'a' AND t.value = ? AND e.kind = ${DELETION_KIND} AND e.pubkey = ?
+    AND e.created_at >= ?
+  LIMIT 1
+`);
+
+// Only these kinds have an address: 0 and 3 and 10000-19999 keep one version
+// per author, 30000-39999 one per author and d tag. An "a" tag naming any other
+// kind must not be read as "every event of that kind".
+function isReplaceableKind(kind: number): boolean {
+  return kind === 0 || kind === 3 || (kind >= 10000 && kind < 20000) || (kind >= 30000 && kind < 40000);
+}
+
+const ADDRESSABLE_MIN = 30000;
+const ADDRESSABLE_MAX = 40000;
+
+// Parse a NIP-01 address, "<kind>:<pubkey>:<d-identifier>". The d identifier is
+// an arbitrary string and may itself contain colons, so only the first two are
+// separators.
+function parseAddress(value: string): { kind: number; pubkey: string; d: string } | null {
+  const first = value.indexOf(':');
+  const second = value.indexOf(':', first + 1);
+  if (first <= 0 || second < 0) return null;
+  const kind = Number(value.slice(0, first));
+  const pubkey = value.slice(first + 1, second);
+  if (!Number.isInteger(kind) || kind < 0 || pubkey.length !== 64) return null;
+  return { kind, pubkey, d: value.slice(second + 1) };
+}
+
+// The address a stored event answers to, or null for kinds that have none.
+function addressOf(event: NostrEvent): string | null {
+  const identity = replacementOf(event);
+  if (!identity) return null;
+  return `${identity.kind}:${identity.pubkey}:${identity.d ?? ''}`;
+}
 
 export const applyDeletion = db.transaction((event: NostrEvent): number => {
   let deleted = 0;
   for (const tag of event.tags) {
     if (tag[0] === 'e' && typeof tag[1] === 'string') {
       deleted += deleteReferencedEvent.run(tag[1], event.pubkey).changes;
+    } else if (tag[0] === 'a' && typeof tag[1] === 'string') {
+      const address = parseAddress(tag[1]);
+      // An author may only retract their own addresses, and only replaceable
+      // ones: "a" is not a way to wipe every event of an arbitrary kind.
+      if (!address || address.pubkey !== event.pubkey || !isReplaceableKind(address.kind)) continue;
+      const d = address.kind >= ADDRESSABLE_MIN && address.kind < ADDRESSABLE_MAX ? address.d : null;
+      deleted += deleteReferencedAddress.run(address.kind, address.pubkey, event.created_at, d, d).changes;
     }
   }
   if (deleted > 0) invalidateEventCount();
@@ -645,7 +704,10 @@ export const applyDeletion = db.transaction((event: NostrEvent): number => {
 
 export function isDeleted(event: NostrEvent): boolean {
   if (event.kind === DELETION_KIND) return false;
-  return deletionExists.get(event.id, event.pubkey) != null;
+  if (deletionExists.get(event.id, event.pubkey) != null) return true;
+  const address = addressOf(event);
+  if (address === null) return false;
+  return addressDeletionExists.get(address, event.pubkey, event.created_at) != null;
 }
 
 export function eventExists(id: string): boolean {

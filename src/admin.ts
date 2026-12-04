@@ -89,8 +89,8 @@ function loadIndexHtml(): string {
     return fs.readFileSync(INDEX_HTML_PATH, 'utf8');
   } catch {
     return (
-      '<!doctype html><meta charset="utf-8"><title>LocaPeer Relay Admin</title>' +
-      `<p>Admin UI not found at ${INDEX_HTML_PATH}</p>`
+      '<!doctype html><meta charset="utf-8"><title>LocaPeer Relay Administrator</title>' +
+      `<p>Administrator UI not found at ${INDEX_HTML_PATH}</p>`
     );
   }
 }
@@ -285,6 +285,23 @@ function broadcastStats(): void {
 
 relayEvents.on('stats', broadcastStats);
 
+// End every open live-stats stream. Used when the admin credentials change: a
+// stream authenticated with the old pair was authorised once, at connect time,
+// and would otherwise keep receiving stats indefinitely. Each client reconnects
+// on its own with whatever credentials it holds, so a panel that rotated its
+// own pair resumes, and one still using the old password is refused at the
+// gate.
+function closeStatsStreams(): void {
+  for (const res of sseClients) {
+    try {
+      res.end();
+    } catch {
+      // The 'close' handler removes clients that are already gone.
+    }
+  }
+  sseClients.clear();
+}
+
 // Keep SSE connections alive through idle NAT/proxy timeouts and refresh
 // slow-moving metrics (e.g. db size between writes).
 setInterval(() => {
@@ -415,7 +432,7 @@ export function startAdminServer(): http.Server {
       // First-run account creation; only allowed before an account exists.
       if (req.method === 'POST' && pathname === '/api/setup') {
         if (isAdminConfigured()) {
-          sendJson(res, 409, { error: 'Admin account already configured' });
+          sendJson(res, 409, { error: 'Administrator account already configured' });
           return;
         }
         const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
@@ -432,7 +449,7 @@ export function startAdminServer(): http.Server {
 
       // Everything below requires the admin account.
       if (!isAdminConfigured()) {
-        sendJson(res, 401, { error: 'Admin account not configured' });
+        sendJson(res, 401, { error: 'Administrator account not configured' });
         return;
       }
       // Gate failed attempts by IP so the login cannot be brute-forced.
@@ -452,7 +469,7 @@ export function startAdminServer(): http.Server {
       if (!creds || !verifyAdmin(creds.username, creds.password)) {
         recordLoginFailure(ip, now);
         auditLog('login_failure', ip, creds?.username ?? 'unknown');
-        writeHead(res, 401, { 'WWW-Authenticate': 'Basic realm="LocaPeer Relay Admin"' });
+        writeHead(res, 401, { 'WWW-Authenticate': 'Basic realm="LocaPeer Relay Administrator"' });
         res.end('Unauthorized');
         return;
       }
@@ -512,6 +529,9 @@ export function startAdminServer(): http.Server {
           sendJson(res, 400, { errors });
           return;
         }
+        // The old password no longer authorises anything, including streams
+        // that were opened with it and are still being written to.
+        closeStatsStreams();
         auditLog('admin_credentials_change', ip, String(body.username).trim());
         sendJson(res, 200, { ok: true });
         return;

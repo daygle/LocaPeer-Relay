@@ -61,7 +61,7 @@ export function createAdminAccount(username: unknown, password: unknown): SetupE
     // Re-checked inside the transaction so two concurrent first-run setups
     // cannot both succeed: the loser would silently take over the account.
     if (getSettingValue(KEY_HASH)) {
-      return [{ field: 'username', message: 'Admin account already configured' }];
+      return [{ field: 'username', message: 'Administrator account already configured' }];
     }
     setSettingValue(KEY_USERNAME, user);
     setSettingValue(KEY_HASH, stored);
@@ -77,7 +77,7 @@ export function changeAdminCredentials(username: unknown, password: unknown): Se
   const { user, pass, errors } = readCredentials(username, password);
   if (errors.length > 0) return errors;
   if (!isAdminConfigured()) {
-    return [{ field: 'username', message: 'Admin account not configured' }];
+    return [{ field: 'username', message: 'Administrator account not configured' }];
   }
 
   const stored = hashPassword(pass);
