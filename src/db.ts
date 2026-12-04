@@ -353,6 +353,8 @@ const storeEvent = db.transaction((event: NostrEvent): SaveResult => {
     tags,
   });
   if (result.changes === 0) return 'duplicate';
+  // This row, and the stale versions dropped below, changed the count.
+  invalidateEventCount();
 
   // Stored so the paged REQ reader can size a page without reading bodies;
   // must match the SQL backfill above.
@@ -637,6 +639,7 @@ export const applyDeletion = db.transaction((event: NostrEvent): number => {
       deleted += deleteReferencedEvent.run(tag[1], event.pubkey).changes;
     }
   }
+  if (deleted > 0) invalidateEventCount();
   return deleted;
 }) as (event: NostrEvent) => number;
 
@@ -773,6 +776,19 @@ export function isExpirationBackfillDone(): boolean {
 
 export function markExpirationBackfillDone(): void {
   metaSet.run(EXPIRATION_BACKFILL_KEY, '1');
+}
+
+// The size backfill is the same one-time scan: on an already converted database
+// it would otherwise walk the whole events table on every restart.
+const SIZE_BACKFILL_KEY = 'event_size_backfill_done';
+
+export function isSizeBackfillDone(): boolean {
+  const row = metaGet.get(SIZE_BACKFILL_KEY) as { value: string } | undefined;
+  return row?.value === '1';
+}
+
+export function markSizeBackfillDone(): void {
+  metaSet.run(SIZE_BACKFILL_KEY, '1');
 }
 
 export function getSharedMaxConnections(): number {
@@ -916,8 +932,27 @@ export function getSettingsRows(): Array<[string, string]> {
 }
 
 // Stats helpers for the admin panel.
+//
+// COUNT(*) walks the whole events table and the panel asks for it up to four
+// times a second (every SSE stats frame, plus /metrics and /api/health), so the
+// result is cached until the table changes: this process's own writes drop the
+// cache, and PRAGMA data_version changes whenever another connection sharing the
+// database commits. The count therefore stays exact; only the redundant scans
+// are skipped.
+let eventCountCache: { dataVersion: number; value: number } | null = null;
+
+export function invalidateEventCount(): void {
+  eventCountCache = null;
+}
+
 export function countEvents(): number {
-  return (eventCount.get() as { n: number }).n;
+  const dataVersion = db.pragma('data_version', { simple: true }) as number;
+  if (eventCountCache !== null && eventCountCache.dataVersion === dataVersion) {
+    return eventCountCache.value;
+  }
+  const value = (eventCount.get() as { n: number }).n;
+  eventCountCache = { dataVersion, value };
+  return value;
 }
 
 export function getDbSizeBytes(): number {
@@ -1002,7 +1037,9 @@ const deleteOldEventsBatch = db.prepare(`
 `);
 
 export function pruneOldEventsBatch(cutoff: number, limit: number): number {
-  return deleteOldEventsBatch.run(cutoff, limit).changes;
+  const deleted = deleteOldEventsBatch.run(cutoff, limit).changes;
+  if (deleted > 0) invalidateEventCount();
+  return deleted;
 }
 
 // Deletes at most `limit` events whose NIP-40 expiration has passed and
@@ -1015,7 +1052,9 @@ const deleteExpiredEventsBatch = db.prepare(`
 `);
 
 export function pruneExpiredEventsBatch(now: number, limit: number): number {
-  return deleteExpiredEventsBatch.run(now, limit).changes;
+  const deleted = deleteExpiredEventsBatch.run(now, limit).changes;
+  if (deleted > 0) invalidateEventCount();
+  return deleted;
 }
 
 // ---------------------------------------------------------------------------

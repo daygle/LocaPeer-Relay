@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -97,8 +97,12 @@ let expirationBackfillRunning = false;
 
 function runSizeBackfill(): void {
   if (sizeBackfillRunning) return;
+  // The scan reads every stored event, so the database records that it has
+  // completed; only a database upgraded from before the size table scans at all.
+  if (isSizeBackfillDone()) return;
   sizeBackfillRunning = true;
   let total = 0;
+  let completed = false;
   const step = (): void => {
     try {
       const updated = backfillEventSizes(SIZE_BACKFILL_BATCH);
@@ -107,11 +111,20 @@ function runSizeBackfill(): void {
         setImmediate(step);
         return;
       }
+      completed = true;
       if (total > 0) log(`[migrate] recorded sizes for ${total} existing events`);
     } catch (err) {
+      // No marker: the next start retries the scan.
       error('[!] event size backfill error:', err);
     }
     sizeBackfillRunning = false;
+    if (completed) {
+      try {
+        markSizeBackfillDone();
+      } catch (err) {
+        error('[!] could not record the size backfill:', err);
+      }
+    }
   };
   setImmediate(step);
 }
@@ -387,6 +400,17 @@ function broadcastEvent(event: NostrEvent): void {
   }
 }
 
+// Spend one unit of the author's write allowance. Kind-5 deletions are exempt so
+// an author can always retract events.
+function acquireAuthorWrite(event: NostrEvent): boolean {
+  if (event.kind === DELETION_KIND) return true;
+  return tryAcquireAuthorWrite(
+    event.pubkey,
+    settings.getInt('AUTHOR_EVENT_LIMIT'),
+    settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS')
+  );
+}
+
 function handleEvent(client: Client, data: unknown[]): void {
   const raw = data[1];
   if (!validateEvent(raw)) {
@@ -434,22 +458,6 @@ function handleEvent(client: Client, data: unknown[]): void {
     return;
   }
 
-  // One author may publish only so many events per window, counted across every
-  // connection, address and relay process: spreading a flood over many IPs does
-  // not multiply the allowance. Kind-5 deletions are exempt so an author can
-  // always retract events.
-  if (
-    event.kind !== DELETION_KIND &&
-    !tryAcquireAuthorWrite(
-      event.pubkey,
-      settings.getInt('AUTHOR_EVENT_LIMIT'),
-      settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS')
-    )
-  ) {
-    send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
-    return;
-  }
-
   // NIP-40: an event whose expiration has passed must not be stored. Checked
   // after the signature so only authentic events are judged.
   const expiresAt = expirationOf(event.tags);
@@ -460,20 +468,35 @@ function handleEvent(client: Client, data: unknown[]): void {
 
   // NIP-01: ephemeral events (kinds 20000-29999) are delivered to live
   // subscribers but never stored, so no REQ can return them and a restart
-  // loses them.
-  if (event.kind >= 20000 && event.kind < 30000) {
+  // loses them. Being unstored, they skip the storage checks below.
+  const ephemeral = event.kind >= 20000 && event.kind < 30000;
+
+  if (!ephemeral) {
+    if (eventExists(event.id)) {
+      send(client.ws, ['OK', event.id, true, 'duplicate: already have this event']);
+      return;
+    }
+
+    if (isDeleted(event)) {
+      send(client.ws, ['OK', event.id, false, 'blocked: event was deleted by its author']);
+      return;
+    }
+  }
+
+  // One author may publish only so many events per window, counted across every
+  // connection, address and relay process: spreading a flood over many IPs does
+  // not multiply the allowance. Only events the relay goes on to store or relay
+  // spend it: an event already stored (or already deleted) that a client
+  // replays from its outbox must not use up the allowance, or the client would
+  // be told "rate-limited" for an event it can never settle.
+  if (!acquireAuthorWrite(event)) {
+    send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
+    return;
+  }
+
+  if (ephemeral) {
     send(client.ws, ['OK', event.id, true, '']);
     broadcastEvent(event);
-    return;
-  }
-
-  if (eventExists(event.id)) {
-    send(client.ws, ['OK', event.id, true, 'duplicate: already have this event']);
-    return;
-  }
-
-  if (isDeleted(event)) {
-    send(client.ws, ['OK', event.id, false, 'blocked: event was deleted by its author']);
     return;
   }
 
