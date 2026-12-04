@@ -3,7 +3,7 @@ import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, eventBytes, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, eventExists, applyDeletion, isDeleted, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { saveEvent, iterateEventPages, StoredEvent, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -320,7 +320,7 @@ function dropIp(ip: string): void {
   }
 }
 
-function send(ws: WebSocket, msg: unknown[]): void {
+function sendFrame(ws: WebSocket, frame: string): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   if (ws.bufferedAmount > SEND_BUFFER_HARD_LIMIT_BYTES) {
     try {
@@ -330,7 +330,11 @@ function send(ws: WebSocket, msg: unknown[]): void {
     }
     return;
   }
-  ws.send(JSON.stringify(msg));
+  ws.send(frame);
+}
+
+function send(ws: WebSocket, msg: unknown[]): void {
+  sendFrame(ws, JSON.stringify(msg));
 }
 
 // NIP-01 allows ids and authors to be full 64-char hex values or prefixes.
@@ -339,9 +343,9 @@ function matchesHexFilter(value: string, candidates: string[]): boolean {
 }
 
 function matchesFilter(event: NostrEvent, filter: Filter): boolean {
-  if (filter.ids?.length && !matchesHexFilter(event.id, filter.ids)) return false;
-  if (filter.authors?.length && !matchesHexFilter(event.pubkey, filter.authors)) return false;
-  if (filter.kinds?.length && !filter.kinds.includes(event.kind)) return false;
+  if (filter.ids && !matchesHexFilter(event.id, filter.ids)) return false;
+  if (filter.authors && !matchesHexFilter(event.pubkey, filter.authors)) return false;
+  if (filter.kinds && !filter.kinds.includes(event.kind)) return false;
   if (filter.since != null && event.created_at < filter.since) return false;
   if (filter.until != null && event.created_at > filter.until) return false;
 
@@ -379,7 +383,7 @@ function validateFilter(f: unknown): f is Filter {
     } else if (key === 'since' || key === 'until') {
       if (!isInt(value)) return false;
     } else if (key === 'limit') {
-      if (!isInt(value) || value <= 0) return false;
+      if (!isInt(value) || value < 0) return false;
     } else if (key === 'locapeer_page') {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
       const before = (value as Record<string, unknown>).before;
@@ -399,11 +403,13 @@ function validateFilter(f: unknown): f is Filter {
 }
 
 function broadcastEvent(event: NostrEvent): void {
+  let serialized: string | undefined;
   for (const client of clients) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
     for (const sub of client.subs.values()) {
       if (matchesSubscription(event, sub)) {
-        send(client.ws, ['EVENT', sub.id, event]);
-        break;
+        serialized ??= JSON.stringify(event);
+        sendFrame(client.ws, `["EVENT",${JSON.stringify(sub.id)},${serialized}]`);
       }
     }
   }
@@ -432,7 +438,8 @@ function handleEvent(client: Client, data: unknown[]): void {
     penalize(client, 'invalid events', STRIKE.invalidEvent);
     return;
   }
-  const event = raw as NostrEvent;
+  const { id, pubkey, created_at, kind, tags, content, sig } = raw;
+  const event: NostrEvent = { id, pubkey, created_at, kind, tags, content, sig };
 
   // Cheap and before the hash/signature work: a future timestamp cannot be
   // allowed to sit ahead of real events or escape the retention cutoff.
@@ -480,36 +487,23 @@ function handleEvent(client: Client, data: unknown[]): void {
   // loses them. Being unstored, they skip the storage checks below.
   const ephemeral = event.kind >= 20000 && event.kind < 30000;
 
-  if (!ephemeral) {
-    if (eventExists(event.id)) {
-      send(client.ws, ['OK', event.id, true, 'duplicate: already have this event']);
-      return;
-    }
-
-    if (isDeleted(event)) {
-      send(client.ws, ['OK', event.id, false, 'blocked: event was deleted by its author']);
-      return;
-    }
-  }
-
-  // One author may publish only so many events per window, counted across every
-  // connection, address and relay process: spreading a flood over many IPs does
-  // not multiply the allowance. Only events the relay goes on to store or relay
-  // spend it: an event already stored (or already deleted) that a client
-  // replays from its outbox must not use up the allowance, or the client would
-  // be told "rate-limited" for an event it can never settle.
-  if (!acquireAuthorWrite(event)) {
-    send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
-    return;
-  }
-
   if (ephemeral) {
+    if (!acquireAuthorWrite(event)) {
+      send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
+      return;
+    }
     send(client.ws, ['OK', event.id, true, '']);
     broadcastEvent(event);
     return;
   }
 
-  const saved = saveEvent(event);
+  const saved = saveEvent(event, () => acquireAuthorWrite(event));
+  if (saved === 'deleted' || saved === 'rate-limited') {
+    send(client.ws, ['OK', event.id, false, saved === 'deleted'
+      ? 'blocked: event was deleted by its author'
+      : 'rate-limited: too many events from this author']);
+    return;
+  }
   if (saved === 'stale') {
     // NIP-01: a replaceable or addressable event keeps only its newest version,
     // so an older one is refused rather than stored next to it.
@@ -522,7 +516,6 @@ function handleEvent(client: Client, data: unknown[]): void {
   }
 
   send(client.ws, ['OK', event.id, true, '']);
-  if (event.kind === DELETION_KIND) applyDeletion(event);
   broadcastEvent(event);
   relayEvents.emit('stats');
 }
@@ -582,7 +575,7 @@ function dropSlowConsumer(client: Client, sub: Subscription): void {
 async function streamStoredEvents(
   client: Client,
   sub: Subscription,
-  pages: Generator<NostrEvent[]>
+  pages: Generator<StoredEvent[]>
 ): Promise<void> {
   client.streams += 1;
   const paginated = Boolean(sub.filters[0].locapeer_page);
@@ -599,16 +592,16 @@ async function streamStoredEvents(
         return;
       }
 
+      if (client.subs.get(sub.id) !== sub) return;
       const next = pages.next();
       if (next.done) break;
 
       const page = next.value;
-      const sizes = page.map(eventBytes);
-      const pageBytes = sizes.reduce((total, size) => total + size, 0);
-      let held = pageBytes;
+      let held = page.reduce((total, entry) => total + entry.bytes, 0);
+      page.reverse();
       client.retainedBytes += held;
       try {
-        for (let i = 0; i < page.length; i++) {
+        while (page.length) {
           if (client.subs.get(sub.id) !== sub) return;
           if (
             client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
@@ -617,10 +610,15 @@ async function streamStoredEvents(
             dropSlowConsumer(client, sub);
             return;
           }
-          if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, page[i]]))) return;
-          if (paginated) before = { created_at: page[i].created_at, id: page[i].id };
-          held -= sizes[i];
-          client.retainedBytes -= sizes[i];
+          // A CLOSE or replacement could arrive while the buffer was draining.
+          if (client.subs.get(sub.id) !== sub) return;
+          const entry = page.pop()!;
+          if (entry.expiresAt === null || entry.expiresAt > Math.floor(Date.now() / 1000)) {
+            if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, entry.event]))) return;
+          }
+          if (paginated) before = { created_at: entry.event.created_at, id: entry.event.id };
+          held -= entry.bytes;
+          client.retainedBytes -= entry.bytes;
         }
       } finally {
         // Anything still unsent when the stream stopped is released here.
@@ -795,13 +793,14 @@ function handleMessage(client: Client, raw: string): void {
 
 function cleanupClient(client: Client, token: string): void {
   clients.delete(client);
-  relayEvents.emit('stats');
+  client.subs.clear();
   clientLeases.delete(client);
   try {
     releaseConnectionLease(token);
   } catch (err) {
     error('[!] lease release error:', err);
   }
+  relayEvents.emit('stats');
 }
 
 // Build NIP-11 relay information response.
@@ -964,6 +963,7 @@ export function createRelay(port: number): http.Server {
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const ip = getClientIp(req);
+    ws.on('error', (err) => error(`[!] ${ip} error:`, err.message));
 
     // Fast local pre-filter before any DB work.
     if (clients.size >= settings.getInt('MAX_CONNECTIONS')) {
@@ -1041,12 +1041,6 @@ export function createRelay(port: number): http.Server {
     ws.on('close', () => {
       cleanupClient(client, leaseToken);
       log(`[-] ${ip} disconnected (total: ${clients.size})`);
-    });
-
-    ws.on('error', (err) => {
-      // 'close' always follows 'error' and does the cleanup; cleaning up here
-      // too would release the lease and emit stats twice for one connection.
-      error(`[!] ${ip} error:`, err.message);
     });
 
     send(ws, ['NOTICE', 'welcome to locapeer-relay']);

@@ -155,6 +155,9 @@ Security notes:
 - Settings and the administrator credentials are stored in the `settings`
   table of the relay database; when multiple relay processes share a
   database, edits propagate to the others within about a minute.
+- A shared SQLite database shares stored history, quotas, and connection
+  accounting. Live WebSocket events are delivered within the publishing
+  process. Use one relay process per endpoint for complete live delivery.
 - The panel is served by the relay process; if the administrator port is
   already in use, the relay logs a warning and keeps running without the panel.
 
@@ -289,9 +292,9 @@ connections, and later starts reclaim space incrementally.
 ### Backing up the database
 
 The relay ships `scripts/backup.sh`, which uses better-sqlite3's online
-backup API inside the running container - safe to run while the relay is up
-(WAL mode keeps the backup consistent), and it pipes the result straight to
-the host, so nothing is left in the volume:
+backup API inside the running container. It copies a consistent snapshot to
+the host and removes the container's temporary copy. An interrupted copy
+does not publish a backup in the destination directory.
 
 ```bash
 ./scripts/backup.sh            # writes ./backups/relay-<timestamp>.db
@@ -306,20 +309,21 @@ so a backup on a second disk (or machine) is what actually protects you.
 
 ### Restoring a backup
 
-1. Stop the relay: `docker compose stop relay`.
+1. Stop every relay process that uses this volume, for example with `docker compose stop relay`.
 2. Replace the database in the volume. With a named volume, run a one-off
    container to copy the file in:
 
    ```bash
    docker run --rm -v locapeer-relay_relay-data:/data \
-     -v "$(pwd)/backups:/backup" alpine \
-     sh -c 'cp /backup/relay-<timestamp>.db /data/relay.db'
+     -v "$(pwd)/backups:/backup:ro" alpine \
+     sh -c 'cp /backup/relay-<timestamp>.db /data/relay.db.restore &&
+       rm -f /data/relay.db-wal /data/relay.db-shm &&
+       mv /data/relay.db.restore /data/relay.db'
    ```
 
 3. Start it again: `docker compose start relay`.
 
-The relay opens the database with WAL mode and never migrates it, so a
-restored file from the same (or an older) version works as-is.
+The relay opens the restored database in WAL mode and applies any missing schema migrations.
 
 ### Health checks
 

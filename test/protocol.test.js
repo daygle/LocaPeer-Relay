@@ -220,6 +220,50 @@ test('matches NIP-01 #p tag filters', async (t) => {
   client.ws.close();
 });
 
+test('live-only and overlapping subscriptions each get their matching event', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  t.after(() => client.ws.close());
+
+  const stored = makeEvent({ content: 'stored' });
+  client.ws.send(JSON.stringify(['EVENT', stored]));
+  assert.ok(await waitFor(() => client.messages.some(([verb, id, ok]) => verb === 'OK' && id === stored.id && ok)));
+
+  const filters = [['live1', { kinds: [1], limit: 0 }], ['live2', { limit: 0 }],
+    ['empty-ids', { ids: [] }], ['empty-kinds', { kinds: [] }], ['empty-authors', { authors: [] }]];
+  for (const [id, filter] of filters) client.ws.send(JSON.stringify(['REQ', id, filter]));
+  assert.ok(await waitFor(() => client.messages.filter(([verb]) => verb === 'EOSE').length === filters.length));
+  assert.equal(client.messages.some(([verb]) => verb === 'EVENT'), false);
+
+  const live = makeEvent({ content: 'live' });
+  client.ws.send(JSON.stringify(['EVENT', live]));
+  assert.ok(await waitFor(() => client.messages.filter(([verb]) => verb === 'EVENT').length >= 2));
+  assert.deepEqual(client.messages.filter(([verb]) => verb === 'EVENT'), [
+    ['EVENT', 'live1', live], ['EVENT', 'live2', live],
+  ]);
+});
+
+test('overlapping filters keep their own limits and repeated tags occupy one slot', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  t.after(() => client.ws.close());
+
+  const now = Math.floor(Date.now() / 1000);
+  const tags = [['p', 'recipient'], ['p', 'recipient'], ['t', 'chat'], ['t', 'chat']];
+  const events = [makeEvent({ tags, createdAt: now }), makeEvent({ tags, createdAt: now - 1 })];
+  for (const event of events) client.ws.send(JSON.stringify(['EVENT', event]));
+  assert.ok(await waitFor(() => client.messages.filter(([verb, , ok]) => verb === 'OK' && ok).length === 2));
+
+  const filter = { '#p': ['recipient'], '#t': ['chat'], limit: 1 };
+  client.ws.send(JSON.stringify(['REQ', 'union', { kinds: [1], limit: 1 }, filter]));
+  client.ws.send(JSON.stringify(['REQ', 'tags', { ...filter, limit: 2 }]));
+  assert.ok(await waitFor(() => client.messages.filter(([verb]) => verb === 'EOSE').length === 2));
+  assert.deepEqual(client.messages.filter(([verb, id]) => verb === 'EVENT' && id === 'union'), [['EVENT', 'union', events[0]]]);
+  assert.deepEqual(client.messages.filter(([verb, id]) => verb === 'EVENT' && id === 'tags'), events.map((event) => ['EVENT', 'tags', event]));
+});
+
 test('matches NIP-01 id prefix filters', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());
