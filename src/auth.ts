@@ -40,7 +40,10 @@ function sameParams(a: ScryptParams, b: ScryptParams): boolean {
 // process or in another relay process sharing the database - invalidates it
 // immediately.
 const AUTH_CACHE_TTL_MS = 60_000;
-let verifiedCache: { key: string; hash: string; expiresAt: number } | null = null;
+// Key the in-memory fingerprint with a process-local secret so the cached
+// value cannot be checked against password guesses without that secret.
+const authCacheSecret = crypto.randomBytes(32);
+let verifiedCache: { key: Buffer; hash: string; expiresAt: number } | null = null;
 
 export function isAdminConfigured(): boolean {
   return Boolean(getSettingValue(KEY_HASH));
@@ -252,8 +255,8 @@ export async function changeAdminCredentials(
   return [];
 }
 
-function cacheKey(username: string, password: string): string {
-  return crypto.createHash('sha256').update(JSON.stringify([username, password])).digest('hex');
+function cacheKey(username: string, password: string): Buffer {
+  return crypto.createHmac('sha256', authCacheSecret).update(JSON.stringify([username, password])).digest();
 }
 
 export async function verifyAdmin(username: unknown, password: unknown): Promise<VerifyResult> {
@@ -267,9 +270,9 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
   const key = cacheKey(username, password);
   if (
     verifiedCache !== null &&
-    verifiedCache.key === key &&
     verifiedCache.hash === storedHash &&
-    verifiedCache.expiresAt > now
+    verifiedCache.expiresAt > now &&
+    crypto.timingSafeEqual(verifiedCache.key, key)
   ) {
     return 'ok';
   }
