@@ -2,7 +2,7 @@ import net from 'net';
 import { banIp, isIpBanned, pruneBans, auditLog } from './db';
 import { isPrivateAddress } from './clientip';
 import { settings } from './settings';
-import { log, error } from './log';
+import { clientAddressForLog, log, error } from './log';
 
 // Automatic bans for misbehaving clients. Offences add weighted strikes to a
 // per-IP score; reaching AUTOBAN_STRIKES within AUTOBAN_WINDOW_SECONDS bans
@@ -69,7 +69,7 @@ export function strike(ip: string, reason: string, weight: number): boolean {
   try {
     const ban = banIp(ip, reason, state.score, settings.getInt('AUTOBAN_DURATION_MINUTES') * 60_000, MAX_BAN_MS);
     const minutes = Math.round((ban.expiresAt - ban.bannedAt) / 60_000);
-    log(`[ban] ${ip} banned for ${minutes}m (${reason}, ${state.score} strikes, ban #${ban.banCount})`);
+    log(`[ban] ${clientAddressForLog(ip)} banned for ${minutes}m (${reason}, ${state.score} strikes, ban #${ban.banCount})`);
     auditLog('auto_ban', ip, `${reason}; ${state.score} strikes; ${minutes}m; ban #${ban.banCount}`);
     return true;
   } catch (err) {

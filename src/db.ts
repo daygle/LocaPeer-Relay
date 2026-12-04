@@ -972,6 +972,12 @@ export function getSettingValue(key: string): string | undefined {
   return row?.value;
 }
 
+const settingDelete = db.prepare('DELETE FROM settings WHERE key = ?');
+
+export function deleteSettingValue(key: string): void {
+  settingDelete.run(key);
+}
+
 export function setSettingValue(key: string, value: string): void {
   settingSet.run(key, value);
 }

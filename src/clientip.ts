@@ -33,9 +33,30 @@ export function isPrivateAddress(raw: string): boolean {
   return false;
 }
 
+let lastProxyList: string | undefined;
+let trustedProxies = new net.BlockList();
+
+function isTrustedProxy(peer: string): boolean {
+  const list = settings.getString('TRUSTED_PROXY_CIDRS');
+  if (!list) return isPrivateAddress(peer);
+  if (list !== lastProxyList) {
+    const next = new net.BlockList();
+    for (const entry of list.split(/[\s,]+/)) {
+      const [address, prefix] = entry.split('/');
+      const family = net.isIPv4(address) ? 'ipv4' : 'ipv6';
+      if (prefix === undefined) next.addAddress(address, family);
+      else next.addSubnet(address, Number(prefix), family);
+    }
+    trustedProxies = next;
+    lastProxyList = list;
+  }
+  const address = stripMappedPrefix(peer);
+  return net.isIP(address) !== 0 && trustedProxies.check(address, net.isIPv4(address) ? 'ipv4' : 'ipv6');
+}
+
 export function getClientIp(req: IncomingMessage): string {
   const peer = req.socket.remoteAddress ?? 'unknown';
-  if (settings.getInt('TRUST_CF_CONNECTING_IP') !== 1 || !isPrivateAddress(peer)) {
+  if (settings.getInt('TRUST_CF_CONNECTING_IP') !== 1 || !isTrustedProxy(peer)) {
     return peer;
   }
   const header = req.headers['cf-connecting-ip'];

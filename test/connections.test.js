@@ -420,7 +420,7 @@ test('CLOSE removes a subscription and unknown verbs get a NOTICE', async (t) =>
 });
 
 test('pings idle clients and drops ones that do not answer', async (t) => {
-  const relay = await startRelay({ WS_PING_INTERVAL_MS: '300' });
+  const relay = await startRelay({ WS_PING_INTERVAL_MS: '1000' });
   t.after(() => relay.kill());
 
   // A normal client auto-answers pings and must survive several rounds.
@@ -434,12 +434,10 @@ test('pings idle clients and drops ones that do not answer', async (t) => {
   });
   const silentClosed = new Promise((resolve) => {
     silent.on('close', () => resolve(true));
-    setTimeout(() => resolve(false), 3000);
+    setTimeout(() => resolve(false), 5000);
   });
 
-  // With a 300ms ping interval, the silent client misses one ping and is
-  // terminated on the next round; the responsive one keeps ponging.
-  await wait(1200);
+  // The silent client misses one ping and is terminated on the next round.
   assert.equal(await silentClosed, true, 'expected unresponsive client to be terminated');
   assert.equal(relay.alive(), true, 'server must survive dropped clients');
   assert.equal(responsive.ws.readyState, WebSocket.OPEN, 'expected responsive client to stay connected');

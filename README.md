@@ -60,6 +60,64 @@ All settings are environment variables:
 > The environment value seeds the initial default, and the database overrides
 > it once a value is edited in the panel.
 
+### Docker deployment and setting precedence
+
+Use `.env` for host port mappings and the tunnel's bootstrap token. Set
+`ADMIN_BIND_ADDRESS` to `127.0.0.1` for access over an SSH port forward,
+or to the address of a trusted LAN or VPN interface. `RELAY_BIND_ADDRESS`
+controls where Docker publishes the public port. Leaving either binding empty keeps Docker’s default publishing on all interfaces. On bare metal, use `ADMIN_HOST` and
+`ADMIN_PORT` directly.
+
+Use optional `relay.env` for runtime options such as `MAX_CONNECTIONS=200`.
+The order is built-in default, validated environment override, then saved
+administrator override. The panel shows the effective value and its source.
+**Reset** removes the saved override and reapplies the environment or built-in
+default. Changes to either environment file require recreating the relevant
+container. Keep the same Compose files in later commands, including updates.
+
+| Deployment | Compose command |
+|---|---|
+| Tunnel with only a local admin port | `docker compose -f docker-compose.yml -f compose.tunnel-only.yml --profile tunnel up -d` |
+| Tunnel with neither port published | `docker compose -f docker-compose.yml -f compose.unpublished.yml --profile tunnel up -d` |
+| Direct relay with the admin port unpublished | `docker compose -f docker-compose.yml -f compose.unpublished-admin.yml up -d` |
+
+The override files require Docker Compose 2.24.4 or newer. Decide how you will
+reach the admin panel before unpublishing its port. The tunnel routes to
+`http://relay:7777` on the Compose network even when the host port is unpublished.
+
+With `TRUST_CF_CONNECTING_IP=1`, set `TRUSTED_PROXY_CIDRS` to your trusted
+proxy addresses or narrowly scoped CIDRs. An empty list preserves the previous
+private-peer behavior. For a container whose address changes, use a dedicated
+network with a stable address or scope the list to the trusted proxy network.
+A mismatch makes the relay use the immediate peer's address instead of the
+forwarded address.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `BANLIST_ENABLED` | `1` | Controls the plain-text feed independently of admin bans. |
+| `METRICS_ENABLED` | `1` | Enables Prometheus metrics on the admin listener. |
+| `METRICS_TOKEN` | Empty | When configured, requires a bearer token for metrics. Use Prometheus `authorization.credentials_file` to keep the token out of scrape config. |
+| `LOG_LEVEL` | `info` | Use `error` to suppress routine console messages. |
+| `LOG_REDACT_CLIENT_IPS` | `0` | Redacts client IPs in the relay's console log. Admin bans and audit records continue to show addresses. |
+
+### Private relay
+
+Private mode is off by default. It uses NIP-42 signed challenges to authenticate
+protocol reads and writes before allowing them. Set these in **Settings → Private
+Relay** or in `relay.env`:
+
+1. Set `PRIVATE_RELAY_URL` to the canonical WebSocket URL used by clients,
+   such as `wss://relay.example.com/`.
+2. Set `PRIVATE_RELAY_PUBKEYS` to the allowed Nostr public keys as 64-character
+   hexadecimal values. Keep private keys on the devices.
+3. Confirm all clients support NIP-42, then set `PRIVATE_RELAY_ENABLED=1`.
+   Existing LocaPeer builds without NIP-42 support cannot use private mode.
+
+Allowlisted sessions can read matching history and publish valid events. This is
+relay-wide access control. It does not partition history by member, and it does
+not change the admin panel login. Avoid listing a private relay alongside public
+relays if you intend to keep events off public relays.
+
 ## Auto-ban
 
 The relay bans IP addresses that keep misbehaving. Each offence adds strikes;
@@ -144,6 +202,11 @@ or close the tab.
 Settings save when you leave a field or change a switch. A rejected value is
 marked beside the field. You can correct it in place or use **Retry unsaved
 settings** after a connection problem.
+
+Open **Logs** for the most recent 100 warnings and errors from the relay
+process. The panel retains short summaries in memory and clears them on
+restart. For full diagnostics or Cloudflare Tunnel logs, use
+`docker compose --profile tunnel logs relay cloudflared`.
 
 Security notes:
 
@@ -307,6 +370,22 @@ Backups go to `backups/` (git-ignored) and are pruned to the newest `KEEP`
 syncthing is enough. The `relay-data` volume is the only place events live,
 so a backup on a second disk (or machine) is what actually protects you.
 
+#### Scheduled backups and failure alerts
+
+On the deployment host, use an existing scheduler and set `BACKUP_DIR` to a
+separate disk or mounted backup destination. For example, with cron and a
+working mail transport, edit the crontab of a user who can run Docker:
+
+```cron
+MAILTO=relay-ops@example.com
+PATH=/usr/local/bin:/usr/bin:/bin
+15 3 * * * output=$(BACKUP_DIR=/mnt/relay-backups KEEP=14 /opt/locapeer-relay/scripts/backup.sh 2>&1) || { echo "LocaPeer-Relay backup failed"; echo "$output"; exit 1; }
+```
+
+Use your monitoring system if cron mail is unavailable. Alert on a failed job
+or a backup older than the schedule permits, and periodically test a restore.
+The backup script honors `COMPOSE_FILE` when supplied to the scheduled job.
+
 ### Restoring a backup
 
 1. Stop every relay process that uses this volume, for example with `docker compose stop relay`.
@@ -435,6 +514,7 @@ Notes:
 | [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5) by `e` id and by `a` address for replaceable and addressable events, scoped to the deleting author |
 | [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay information document (`Accept: application/nostr+json`) |
 | [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration timestamp: expired events are rejected at ingestion, never served, and removed by maintenance |
+| [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Authentication when private relay mode is enabled |
 
 ## LocaPeer event kinds
 
