@@ -62,12 +62,18 @@ function loginLockedSeconds(ip: string, now: number): number {
 
 function recordLoginFailure(ip: string, now: number): void {
   let entry = loginFailures.get(ip);
-  if (!entry || entry.lockedUntil > 0 || now - entry.first > LOGIN_WINDOW_MS) {
+  // A failure inside an active lockout must not restart the count: attempts
+  // that were already verifying when the lock was set still land here, and
+  // resetting would silently clear the lock. Only a fresh window (no entry, or
+  // one whose window has passed) starts over.
+  if (!entry || now - entry.first > LOGIN_WINDOW_MS) {
     entry = { count: 0, first: now, lockedUntil: 0 };
     loginFailures.set(ip, entry);
   }
   entry.count += 1;
-  if (entry.count >= LOGIN_MAX_FAILURES) {
+  // Only an unlocked entry starts a cooldown, so the lock lasts the documented
+  // 15 minutes rather than being extended by attempts that pile up behind it.
+  if (entry.count >= LOGIN_MAX_FAILURES && entry.lockedUntil <= now) {
     entry.lockedUntil = now + LOGIN_LOCKOUT_MS;
   }
 }
@@ -83,6 +89,12 @@ setInterval(() => {
     if (now - at >= LOGIN_SUCCESS_AUDIT_INTERVAL_MS) lastLoginAudit.delete(ip);
   }
 }, 5 * 60_000).unref();
+
+// Setup can succeed exactly once, so only one first-run request may run at a
+// time. Without this every concurrent POST /api/setup would spend a full scrypt
+// hash before discovering that another request had already created the account,
+// letting an unauthenticated burst fill the hash queue.
+let setupInFlight = false;
 
 function loadIndexHtml(): string {
   try {
@@ -435,15 +447,24 @@ export function startAdminServer(): http.Server {
           sendJson(res, 409, { error: 'Administrator account already configured' });
           return;
         }
-        const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
-        const setupIp = req.socket.remoteAddress ?? 'unknown';
-        const errors = createAdminAccount(body.username, body.password);
-        if (errors.length > 0) {
-          sendJson(res, 400, { errors });
+        if (setupInFlight) {
+          sendJson(res, 409, { error: 'Administrator setup already in progress' });
           return;
         }
-        auditLog('admin_setup', setupIp, String(body.username));
-        sendJson(res, 200, { ok: true });
+        setupInFlight = true;
+        try {
+          const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
+          const setupIp = req.socket.remoteAddress ?? 'unknown';
+          const errors = await createAdminAccount(body.username, body.password);
+          if (errors.length > 0) {
+            sendJson(res, 400, { errors });
+            return;
+          }
+          auditLog('admin_setup', setupIp, String(body.username));
+          sendJson(res, 200, { ok: true });
+        } finally {
+          setupInFlight = false;
+        }
         return;
       }
 
@@ -465,9 +486,25 @@ export function startAdminServer(): http.Server {
         return;
       }
 
+      // Concurrent attempts are bounded by the hash queue in auth.ts, which
+      // sheds overflow by refusing the derivation. That answer says nothing
+      // about the credentials, so it is reported as overload and kept out of the
+      // failure counter: a panel burst must not lock out the administrator who
+      // sent it.
       const creds = parseBasicAuth(req);
-      if (!creds || !verifyAdmin(creds.username, creds.password)) {
-        recordLoginFailure(ip, now);
+      const result = creds ? await verifyAdmin(creds.username, creds.password) : 'denied';
+      if (result === 'busy') {
+        writeHead(res, 503, { 'Retry-After': '1' });
+        res.end(JSON.stringify({
+          error: 'The relay is busy hashing passwords - try again',
+          retryAfterSeconds: 1,
+        }));
+        return;
+      }
+      if (result !== 'ok' || !creds) {
+        // Fresh timestamp: the verification above took a while, and the window
+        // and lockout have to be measured from when the failure was decided.
+        recordLoginFailure(ip, Date.now());
         auditLog('login_failure', ip, creds?.username ?? 'unknown');
         writeHead(res, 401, { 'WWW-Authenticate': 'Basic realm="LocaPeer Relay Administrator"' });
         res.end('Unauthorized');
@@ -524,7 +561,7 @@ export function startAdminServer(): http.Server {
       // password again; the old password stops working immediately.
       if (req.method === 'POST' && pathname === '/api/credentials') {
         const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
-        const errors = changeAdminCredentials(body.username, body.password);
+        const errors = await changeAdminCredentials(body.username, body.password);
         if (errors.length > 0) {
           sendJson(res, 400, { errors });
           return;

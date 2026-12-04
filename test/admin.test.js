@@ -4,7 +4,32 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomBytes } = require('node:crypto');
+const { randomBytes, scryptSync } = require('node:crypto');
+const http = require('node:http');
+const Database = require('better-sqlite3');
+
+// A request on its own socket, with no client-side queue: needed to put more
+// requests in flight than a fetch pool would.
+function rawGet(port, pathname, authorization) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: pathname,
+        method: 'GET',
+        agent: false,
+        headers: { ...(authorization ? { Authorization: authorization } : {}), Connection: 'close' },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode }));
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 const { TMP_DIR, makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
 const {
@@ -578,5 +603,160 @@ test('admin API: failed logins lock the IP out of the panel', async (t) => {
 
   // The relay itself is unaffected by the lockout.
   assert.equal(relay.alive(), true);
+});
+
+test('admin API: a burst of logins hashes off the event loop and still trips the lockout', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  // Twenty bad logins at once: each one costs a real scrypt hash, so with a
+  // synchronous hash the relay's event loop would be stuck for seconds.
+  const wrong = { Authorization: 'Basic ' + Buffer.from('admin:wrongpass').toString('base64') };
+  const burst = Promise.all(
+    Array.from({ length: 20 }, () =>
+      fetch(`http://127.0.0.1:${adminPort}/api/settings`, { headers: wrong }).then((r) => r.status)
+    )
+  );
+
+  // The unauthenticated health endpoint must answer while that burst is still
+  // hashing: the work belongs on the threadpool, not the main thread.
+  await wait(50);
+  const started = Date.now();
+  const health = await adminFetch(adminPort, '/api/health');
+  const elapsed = Date.now() - started;
+  assert.equal(health.res.status, 200, 'health should answer during the burst');
+  assert.ok(elapsed < 1500, `health took ${elapsed} ms while logins were hashing`);
+
+  // Every attempt is refused, one way or another: 401 for wrong credentials,
+  // 503 for a derivation the queue shed (overload, which must not count as a
+  // failure), and 429 for requests that arrive once the failures above have
+  // already tripped the lockout.
+  const statuses = await burst;
+  assert.ok(
+    statuses.every((s) => s === 401 || s === 429 || s === 503),
+    `unexpected statuses: ${statuses.join(',')}`
+  );
+  assert.ok(statuses.includes(401), 'expected bad credentials to be rejected');
+
+  // The burst still counts against the address: it is locked out afterwards,
+  // credentials or not.
+  const locked = await fetch(`http://127.0.0.1:${adminPort}/api/settings`, {
+    headers: { Authorization: adminAuth() },
+  });
+  assert.equal(locked.status, 429, 'expected the burst to trip the lockout');
+  assert.equal(relay.alive(), true);
+});
+
+test('admin API: a shed login is not counted against the lockout', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  // Twenty correct logins at once, like the panel opening after the 60 s cache
+  // expired. Only one derivation fits at a time, so the rest are shed with a
+  // 503 - an overload answer that says nothing about the password.
+  const results = await Promise.all(
+    Array.from({ length: 20 }, () => rawGet(adminPort, '/api/settings', adminAuth()))
+  );
+  const statuses = results.map((r) => r.status);
+  assert.ok(
+    statuses.includes(503),
+    `expected the queue to shed some requests, got ${statuses.join(',')}`
+  );
+  assert.ok(statuses.includes(200), 'expected the credentials to be accepted');
+
+  // If those 503s counted as failures the address would be locked out for 15
+  // minutes, and the administrator behind the burst would be shut out.
+  const after = await adminFetch(adminPort, '/api/settings', { headers: { Authorization: adminAuth() } });
+  assert.equal(after.res.status, 200, 'a burst of correct credentials must not trip the lockout');
+});
+
+test('admin API: concurrent setup requests spend one hash and refuse the rest', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+
+  // Setup is unauthenticated and hashes before it writes, so without a guard
+  // every one of these would queue a derivation and the burst would fill the
+  // hash queue (seen before the fix: eighteen "relay is busy" 400s).
+  const started = Date.now();
+  const results = await Promise.all(
+    Array.from({ length: 20 }, () =>
+      fetch(`http://127.0.0.1:${adminPort}/api/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+      }).then(async (res) => ({ status: res.status, body: await res.json().catch(() => ({})) }))
+    )
+  );
+  const elapsed = Date.now() - started;
+
+  assert.equal(
+    results.filter((r) => r.status === 200).length,
+    1,
+    'exactly one setup may win'
+  );
+  for (const result of results.filter((r) => r.status !== 200)) {
+    assert.equal(result.status, 409, `unexpected status ${result.status}: ${JSON.stringify(result.body)}`);
+  }
+  assert.equal(
+    results.some((r) => r.status === 400),
+    false,
+    'no request should have queued a second hash'
+  );
+  // One derivation (~0.2-0.3 s) plus twenty cheap refusals; one hash per
+  // request would take seconds.
+  assert.ok(elapsed < 1500, `setup burst took ${elapsed} ms`);
+
+  // The account that won still works.
+  const ok = await adminFetch(adminPort, '/api/settings', { headers: { Authorization: adminAuth() } });
+  assert.equal(ok.res.status, 200, 'expected the winning credentials to log in');
+});
+
+test('admin API: a hash stored at the old scrypt cost still logs in and is upgraded', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `upgrade-${process.pid}-${Date.now()}.db`);
+  t.after(() => {
+    for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) fs.rmSync(file, { force: true });
+  });
+
+  const adminPort = nextAdminPort();
+  const first = await startRelay({ ADMIN_PORT: String(adminPort) }, { dbPath, keepDbFiles: true });
+  t.after(() => first.kill());
+  await setupAdmin(adminPort);
+  await first.kill();
+
+  // Rewrite the stored hash the way an older release left it: `salt$hash` at
+  // Node's default scrypt cost (N=2^14, 16 MiB), which is too cheap.
+  const salt = randomBytes(16).toString('hex');
+  const legacy = `${salt}$${scryptSync(ADMIN_PASS, salt, 64).toString('hex')}`;
+  const seed = new Database(dbPath);
+  const seeded = seed.prepare('UPDATE settings SET value = ? WHERE key = ?').run(legacy, 'ADMIN_HASH');
+  assert.equal(seeded.changes, 1, 'expected to overwrite the stored hash with the legacy format');
+  seed.close();
+
+  const second = await startRelay({ ADMIN_PORT: String(adminPort) }, { dbPath, keepDbFiles: true });
+  t.after(() => second.kill());
+
+  // The old record must still authenticate - nobody is locked out - and the
+  // login rewrites it at the current cost.
+  const ok = await adminFetch(adminPort, '/api/settings', { headers: { Authorization: adminAuth() } });
+  assert.equal(ok.res.status, 200, 'an old hash must still log in');
+
+  const check = new Database(dbPath, { readonly: true });
+  const stored = check.prepare("SELECT value FROM settings WHERE key = 'ADMIN_HASH'").get().value;
+  check.close();
+  assert.match(stored, /^scrypt\$131072\$8\$1\$/, 'expected the hash to be rewritten at the current cost');
+
+  // The rewritten record is still checked against the password, right and wrong.
+  const again = await adminFetch(adminPort, '/api/settings', { headers: { Authorization: adminAuth() } });
+  assert.equal(again.res.status, 200, 'the upgraded hash must accept the same password');
+  const wrong = await adminFetch(adminPort, '/api/settings', {
+    headers: { Authorization: 'Basic ' + Buffer.from(`${ADMIN_USER}:wrongpass`).toString('base64') },
+  });
+  assert.equal(wrong.res.status, 401, 'the upgraded hash must still reject a wrong password');
 });
 
