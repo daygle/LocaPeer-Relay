@@ -11,13 +11,16 @@ cd locapeer-relay
 docker compose up -d
 ```
 
-The relay listens on `ws://localhost:7777` by default.
-
-In the LocaPeer app go to **Settings → Relay** and enter `wss://relay.daygle.net`.
+The relay listens on `ws://localhost:7777` by default. For LocaPeer clients,
+give the relay a secure `wss://` endpoint through a [Cloudflare Tunnel](#cloudflare-tunnel-optional)
+or a [TLS reverse proxy](#reverse-proxy-with-nginx-https--wss). In LocaPeer,
+open **Settings → Relays** and add your relay’s URL under **Custom Relays**,
+for example `wss://relay.example.com`.
 
 ## Configuration
 
-All settings are environment variables:
+Startup options use environment variables. Runtime settings can also be changed
+in the [administrator panel](#admin-panel).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -32,7 +35,8 @@ All settings are environment variables:
 | `MAX_CONNECTIONS_PER_IP` | `10` | Max concurrent connections from a single IP across all relay processes sharing the database |
 | `IP_CONNECT_RATE` | `5` | Max new connections per second from a single IP (token refill rate, shared across processes) |
 | `IP_CONNECT_BURST` | `10` | Max burst of new connections from a single IP before throttling starts (shared across processes) |
-| `TRUST_CF_CONNECTING_IP` | `1` | Use the real client address from Cloudflare's `CF-Connecting-IP` header for the per-IP limits. Only honoured when the direct peer is a loopback or private address (e.g. the `cloudflared` container), so internet clients can't spoof it. Set to `0` to always use the socket address |
+| `TRUST_CF_CONNECTING_IP` | `1` | Read Cloudflare’s `CF-Connecting-IP` header from a trusted direct peer for per-IP limits and bans. Set to `0` to always use the socket address. |
+| `TRUSTED_PROXY_CIDRS` | *(empty)* | Trusted direct proxy addresses or CIDRs. An empty list trusts loopback and private peers. |
 | `RATE_LIMIT_MESSAGES` | `60` | Max messages per second per connection (token refill rate) |
 | `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts. A throttled `REQ` prompts a reconnect so the client can retry its subscriptions. The relay counts reaching `max(10, RATE_LIMIT_BURST)` consecutive throttled messages as flooding (5 strikes, see [Auto-ban](#auto-ban)) |
 | `AUTHOR_EVENT_LIMIT` | `1000` | Max events one author key may publish per window, counted across every connection, IP and relay process sharing the database, so spreading a flood over many addresses does not multiply the allowance. Later events get `OK false "rate-limited:"`. Kind-5 deletions are exempt so an author can always retract events |
@@ -47,18 +51,9 @@ All settings are environment variables:
 | `ADMIN_HOST` | `0.0.0.0` | Address the administrator panel binds to |
 | `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the administrator panel writes the Cloudflare tunnel token for the cloudflared container |
 
-> The administrator account and every tunable setting above live in the relay
-> database, not in the environment. The environment value only seeds the
-> initial default on first boot; after the first edit in the panel the
-> database wins. The few variables that stay env-only (`PORT`, `DB_PATH`,
-> `ADMIN_PORT`, `ADMIN_HOST`, `TUNNEL_ENV_PATH`) are bootstrap settings the
-> process needs before it can serve anything.
-
-> Most of these variables can be changed at runtime through the administrator
-> panel instead of the environment; see the [Administrator panel](#admin-panel)
-> section.
-> The environment value seeds the initial default, and the database overrides
-> it once a value is edited in the panel.
+The administrator account and saved runtime overrides are stored in the relay
+database. `PORT`, `DB_PATH`, `ADMIN_PORT`, `ADMIN_HOST` and
+`TUNNEL_ENV_PATH` are startup-only environment settings.
 
 ### Docker deployment and setting precedence
 
@@ -256,9 +251,10 @@ cleaned up after each run.
 
 ## Prometheus metrics
 
-The administrator server exposes a Prometheus-compatible metrics endpoint at
-`GET /metrics` (unauthenticated, LAN-only). It returns the following gauges
-and counters:
+The administrator server exposes `GET /metrics` for Prometheus on the admin
+listener. With the default settings it accepts requests without credentials.
+Set `METRICS_TOKEN` to require a bearer token, or set `METRICS_ENABLED=0`
+to disable the endpoint. It returns the following gauges and counters.
 
 - `relay_connections` - active WebSocket connections across every relay
   process sharing the database
@@ -293,6 +289,9 @@ scrape_configs:
     static_configs:
       - targets: ['192.168.10.108:8080']
     metrics_path: /metrics
+    # Add this block when METRICS_TOKEN is configured.
+    # authorization:
+    #   credentials_file: /etc/prometheus/secrets/locapeer-relay-token
 ```
 
 ## Updating
@@ -307,14 +306,28 @@ Take a [backup](#backing-up-the-database) before updating as usual.
 
 ### With Docker
 
+For the default stack:
+
 ```bash
 cd /opt/locapeer-relay
-git pull
-docker compose up -d --build
+git pull --ff-only
+docker compose build --pull
+docker compose up -d
 ```
 
-The `--build` flag rebuilds the image so new dependencies and code are
-picked up. To reclaim disk from the old image afterwards:
+Use the same profile and Compose files your deployment already uses for both
+commands. For example, if your tunnel uses the loopback-only admin override:
+
+```bash
+cd /opt/locapeer-relay
+git pull --ff-only
+docker compose -f docker-compose.yml -f compose.tunnel-only.yml --profile tunnel build --pull
+docker compose -f docker-compose.yml -f compose.tunnel-only.yml --profile tunnel up -d
+```
+
+If your tunnel uses only the base Compose file, keep `--profile tunnel` and
+omit the `-f` options. Building with `--pull` refreshes the base images before
+Compose recreates services whose images changed. To reclaim disk afterwards:
 
 ```bash
 docker image prune -f
