@@ -115,7 +115,9 @@ authentication, authorization, or encryption at the relay level:
   distributed attacker rotating IPs can still open many connections from
   many addresses. Tighten the `MAX_*`, `IP_*`, and `RATE_LIMIT_*`
   variables, or put the relay behind a proxy, for stricter control.
-- No content moderation or deletion. The relay implements NIP-01 only
-  (no NIP-09 deletion, no NIP-42 auth), and events are stored forever.
+- No content moderation and no NIP-42 authentication. The relay implements
+  NIP-01, NIP-09 (author deletion) and NIP-40 (expiration); events are kept
+  until their NIP-40 expiration, the optional `RETENTION_DAYS` window, or the
+  author deletes them.
 - Events stored before an upgrade are not re-validated against newer
   verification logic.

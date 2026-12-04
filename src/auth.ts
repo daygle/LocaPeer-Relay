@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getSettingValue, setSettingValue } from './db';
+import { getSettingValue, setSettingValue, runInTransaction } from './db';
 
 // The admin account is created on first access to the panel and stored in
 // the settings table (never in the environment). The password is hashed
@@ -30,14 +30,41 @@ export function createAdminAccount(username: unknown, password: unknown): SetupE
   if (errors.length > 0) return errors;
 
   const salt = crypto.randomBytes(16).toString('hex');
+  // Hash before opening the transaction: scrypt is deliberately slow, and a
+  // write transaction held for its duration would block the relay's database.
   const hash = crypto.scryptSync(pass, salt, SCRYPT_KEYLEN).toString('hex');
-  setSettingValue(KEY_USERNAME, user);
-  setSettingValue(KEY_HASH, `${salt}$${hash}`);
-  return [];
+  return runInTransaction((): SetupError[] => {
+    // Re-checked inside the transaction so two concurrent first-run setups
+    // cannot both succeed: the loser would silently take over the account.
+    if (getSettingValue(KEY_HASH)) {
+      return [{ field: 'username', message: 'Admin account already configured' }];
+    }
+    setSettingValue(KEY_USERNAME, user);
+    setSettingValue(KEY_HASH, `${salt}$${hash}`);
+    return [];
+  });
+}
+
+// Successful verifications are cached briefly. The panel authenticates with
+// Basic auth on every request, so without this each API call would run scrypt
+// synchronously (~50-100 ms) on the relay's event loop. The key is a hash of the
+// presented credentials, so a wrong password is never served from the cache, and
+// the account cannot change once it exists (a new one is only created while
+// none does).
+const AUTH_CACHE_TTL_MS = 60_000;
+const AUTH_CACHE_MAX_ENTRIES = 64;
+const verifiedCredentials = new Map<string, number>();
+
+function cacheKey(username: string, password: string): string {
+  return crypto.createHash('sha256').update(`${username}\u0000${password}`).digest('hex');
 }
 
 export function verifyAdmin(username: unknown, password: unknown): boolean {
   if (typeof username !== 'string' || typeof password !== 'string') return false;
+  const key = cacheKey(username, password);
+  const now = Date.now();
+  if ((verifiedCredentials.get(key) ?? 0) > now) return true;
+
   const storedUser = getSettingValue(KEY_USERNAME);
   const storedHash = getSettingValue(KEY_HASH);
   if (!storedHash || !storedUser) return false;
@@ -52,5 +79,10 @@ export function verifyAdmin(username: unknown, password: unknown): boolean {
 
   const given = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
   const expected = Buffer.from(hash, 'hex');
-  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  const ok = given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  if (ok) {
+    if (verifiedCredentials.size >= AUTH_CACHE_MAX_ENTRIES) verifiedCredentials.clear();
+    verifiedCredentials.set(key, now + AUTH_CACHE_TTL_MS);
+  }
+  return ok;
 }

@@ -12,7 +12,8 @@ import { log, error } from './log';
 // publish this port on the host (compose does this) and do NOT route it
 // through the tunnel or a public reverse proxy.
 const ADMIN_HOST = process.env.ADMIN_HOST ?? '0.0.0.0';
-const ADMIN_PORT = parseInt(process.env.ADMIN_PORT ?? '8080', 10);
+const ADMIN_PORT_RAW = process.env.ADMIN_PORT ?? '8080';
+const ADMIN_PORT = Number(ADMIN_PORT_RAW);
 const INDEX_HTML_PATH = path.join(__dirname, '..', 'admin', 'index.html');
 const FAVICON_PATH = path.join(__dirname, '..', 'admin', 'favicon.svg');
 
@@ -41,6 +42,18 @@ interface LoginAttempts {
 
 const loginFailures = new Map<string, LoginAttempts>();
 
+// A successful login is recorded at most once per address per window: the panel
+// sends Basic auth on every request, so logging each authenticated call would
+// fill the audit table with duplicate "logins" and push out real events.
+const LOGIN_SUCCESS_AUDIT_INTERVAL_MS = 5 * 60_000;
+const lastLoginAudit = new Map<string, number>();
+
+function auditLoginSuccess(ip: string, username: string, now: number): void {
+  if (now - (lastLoginAudit.get(ip) ?? 0) < LOGIN_SUCCESS_AUDIT_INTERVAL_MS) return;
+  lastLoginAudit.set(ip, now);
+  auditLog('login_success', ip, username);
+}
+
 function loginLockedSeconds(ip: string, now: number): number {
   const entry = loginFailures.get(ip);
   if (!entry || entry.lockedUntil <= now) return 0;
@@ -65,6 +78,9 @@ setInterval(() => {
   for (const [ip, entry] of loginFailures) {
     if (entry.lockedUntil > 0 && entry.lockedUntil <= now) loginFailures.delete(ip);
     else if (entry.lockedUntil === 0 && now - entry.first > LOGIN_WINDOW_MS) loginFailures.delete(ip);
+  }
+  for (const [ip, at] of lastLoginAudit) {
+    if (now - at >= LOGIN_SUCCESS_AUDIT_INTERVAL_MS) lastLoginAudit.delete(ip);
   }
 }, 5 * 60_000).unref();
 
@@ -99,12 +115,9 @@ function parseBasicAuth(req: http.IncomingMessage): { username: string; password
   if (!header.startsWith('Basic ')) return null;
   const encoded = header.slice(6).trim();
   if (!encoded) return null;
-  let decoded = '';
-  try {
-    decoded = Buffer.from(encoded, 'base64').toString('utf8');
-  } catch {
-    return null;
-  }
+  // Buffer.from() decodes base64 leniently and never throws; a decoded value
+  // without a colon is rejected below.
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8');
   const idx = decoded.indexOf(':');
   if (idx < 0) return null;
   return { username: decoded.slice(0, idx), password: decoded.slice(idx + 1) };
@@ -178,7 +191,7 @@ function readVersion(): string {
 // Read once: /api/status, /api/health and every stats frame report it.
 const VERSION = readVersion();
 
-export function getVersion(): string {
+function getVersion(): string {
   return VERSION;
 }
 
@@ -190,8 +203,10 @@ function getTunnelStatus(): { configured: boolean; healthy: boolean } {
     try {
       const tunnelEnvPath = settings.tunnelEnvPath;
       if (fs.existsSync(tunnelEnvPath)) {
-        const content = fs.readFileSync(tunnelEnvPath, 'utf8').trim();
-        if (content.includes('TUNNEL_TOKEN=')) {
+        const content = fs.readFileSync(tunnelEnvPath, 'utf8');
+        // The panel rewrites the file with an empty value when the token is
+        // cleared, so only a non-empty assignment counts as configured.
+        if (/^TUNNEL_TOKEN=.+$/m.test(content)) {
           return { configured: true, healthy: true };
         }
       }
@@ -442,7 +457,7 @@ export function startAdminServer(): http.Server {
         return;
       }
       loginFailures.delete(ip);
-      auditLog('login_success', ip, creds.username);
+      auditLoginSuccess(ip, creds.username, now);
 
       if (req.method === 'GET' && pathname === '/api/stats/stream') {
         writeHead(res, 200, {
@@ -476,7 +491,6 @@ export function startAdminServer(): http.Server {
 
       if (req.method === 'PUT' && pathname === '/api/settings') {
         const body = JSON.parse(await readBody(req)) as { values?: Record<string, unknown> };
-        const ip = req.socket.remoteAddress ?? 'unknown';
         const values = body.values ?? {};
         auditLog('settings_change', ip, JSON.stringify(redactSettings(values)));
         const errors = settings.setMany(values);
@@ -533,6 +547,15 @@ export function startAdminServer(): http.Server {
       error('[admin] server error:', err);
     }
   });
+
+  // listen() throws on an out-of-range port, which would take the whole relay
+  // down; a bad admin setting only disables the panel, like a port in use.
+  if (!Number.isInteger(ADMIN_PORT) || ADMIN_PORT < 1 || ADMIN_PORT > 65535) {
+    error(
+      `[admin] invalid ADMIN_PORT "${ADMIN_PORT_RAW}" (expected an integer between 1 and 65535) - admin panel disabled`
+    );
+    return server;
+  }
 
   server.listen(ADMIN_PORT, ADMIN_HOST);
   log(`admin panel on http://${ADMIN_HOST}:${ADMIN_PORT}`);

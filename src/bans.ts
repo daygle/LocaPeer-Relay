@@ -37,7 +37,7 @@ interface StrikeState {
 
 const strikes = new Map<string, StrikeState>();
 
-export function isBannable(ip: string): boolean {
+function isBannable(ip: string): boolean {
   return net.isIP(ip) !== 0 && !isPrivateAddress(ip);
 }
 

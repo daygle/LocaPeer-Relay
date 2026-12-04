@@ -376,7 +376,10 @@ class Settings {
   // cloudflared wrapper container can source it on its next start. Written
   // atomically; owned by the cloudflared nonroot uid (65532) when possible.
   private writeTunnelEnv(): void {
-    const token = this.getString('TUNNEL_TOKEN');
+    // A pasted token can arrive with a trailing newline or stray whitespace;
+    // written raw it would add extra lines (and variables) to the env file
+    // cloudflared reads.
+    const token = this.getString('TUNNEL_TOKEN').replace(/[\r\n]+/g, '');
     const tmp = `${this.tunnelEnvPath}.tmp`;
     try {
       fs.writeFileSync(tmp, `TUNNEL_TOKEN=${token}\n`, { mode: 0o600 });

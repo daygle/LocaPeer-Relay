@@ -990,7 +990,8 @@ export function createRelay(port: number): http.Server {
     });
 
     ws.on('error', (err) => {
-      cleanupClient(client, leaseToken);
+      // 'close' always follows 'error' and does the cleanup; cleaning up here
+      // too would release the lease and emit stats twice for one connection.
       error(`[!] ${ip} error:`, err.message);
     });
 

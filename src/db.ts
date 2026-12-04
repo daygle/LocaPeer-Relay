@@ -422,7 +422,7 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
 // is streamed, because better-sqlite3 rejects writes while a cursor is open on
 // the same connection -- and the relay must keep accepting EVENTs, REQs and
 // CLOSEs on other connections while this one is still streaming.
-export const SCAN_WINDOW_ROWS = 50;
+const SCAN_WINDOW_ROWS = 50;
 
 // Serialized size of a stored event, used for the relay's retained-byte
 // accounting. The same size is stored in `event_sizes` (see the migration and
@@ -544,16 +544,25 @@ export function* iterateEventPages(
       if (!rows.length) return false;
 
       cursor = { createdAt: rows[rows.length - 1].created_at, id: rows[rows.length - 1].id };
-      pending = rows
-        .filter((row) => !seen.has(row.id))
-        .map((row) => ({
+      // An event whose tag appears twice with a value the filter matches (or an
+      // event matching two values of one filter) is returned once per matching
+      // tag row by the JOIN, so the window is deduped by id. Without this the
+      // same event is hydrated twice and sent twice on one subscription, which
+      // NIP-01 does not allow.
+      const windowIds = new Set<string>();
+      pending = [];
+      for (const row of rows) {
+        if (seen.has(row.id) || windowIds.has(row.id)) continue;
+        windowIds.add(row.id);
+        pending.push({
           id: row.id,
           createdAt: row.created_at,
           // Events written before the size table existed have no row there
           // until the backfill reaches them; treat them as the largest possible
           // frame so the page budget still holds.
           size: row.size_bytes ?? UNKNOWN_EVENT_BYTES,
-        }));
+        });
+      }
       return true;
     };
 
@@ -665,7 +674,7 @@ const connLeaseCountAllByIp = db.prepare(
 // A relay process records its live buffer totals here every second, so every
 // process sharing the database can add the others' gauges to its own. Rows
 // older than PROCESS_STATS_STALE_MS are ignored and pruned.
-export const PROCESS_STATS_STALE_MS = 10_000;
+const PROCESS_STATS_STALE_MS = 10_000;
 
 const processStatsUpsert = db.prepare(`
   INSERT INTO relay_processes (process_id, pid, updated_at, send_bytes, req_bytes)
@@ -895,6 +904,13 @@ export function setSettingValue(key: string, value: string): void {
   settingSet.run(key, value);
 }
 
+// Run `fn` inside one write transaction. Used where several settings have to
+// land together: an admin account's username and hash must never be written
+// apart, or a crash between them leaves the panel half-configured.
+export function runInTransaction<T>(fn: () => T): T {
+  return db.transaction(fn)();
+}
+
 export function getSettingsRows(): Array<[string, string]> {
   return (settingAll.all() as Array<{ key: string; value: string }>).map((r) => [r.key, r.value]);
 }
@@ -1014,10 +1030,20 @@ const recentAudit = db.prepare(
 );
 const pruneAudit = db.prepare('DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1000)');
 
+// The prune is a scan of the whole table, so it runs once every few inserts
+// instead of on every row; the table can hold at most 1000 + PRUNE_EVERY - 1
+// entries. Every admin request writes here, so per-row pruning would cost a
+// statement (and a WAL page) per request.
+const AUDIT_PRUNE_EVERY = 32;
+let auditInsertsSincePrune = 0;
+
 export function auditLog(action: string, ip: string | null, detail: string | null): void {
   insertAudit.run(Math.floor(Date.now() / 1000), action, ip, detail);
-  // Keep the table bounded.
-  pruneAudit.run();
+  auditInsertsSincePrune += 1;
+  if (auditInsertsSincePrune >= AUDIT_PRUNE_EVERY) {
+    auditInsertsSincePrune = 0;
+    pruneAudit.run();
+  }
 }
 
 export function getAuditLog(limit: number = 100): Array<{ ts: number; action: string; ip: string | null; detail: string | null }> {
