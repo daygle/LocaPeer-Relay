@@ -40,10 +40,18 @@ function sameParams(a: ScryptParams, b: ScryptParams): boolean {
 // process or in another relay process sharing the database - invalidates it
 // immediately.
 const AUTH_CACHE_TTL_MS = 60_000;
-// Key the in-memory fingerprint with a process-local secret so the cached
-// value cannot be checked against password guesses without that secret.
-const authCacheSecret = crypto.randomBytes(32);
-let verifiedCache: { key: Buffer; hash: string; expiresAt: number } | null = null;
+// Keep the cached credentials encrypted with an ephemeral process-local key.
+const authCacheKey = crypto.randomBytes(32);
+
+interface VerifiedCache {
+  ciphertext: Buffer;
+  nonce: Buffer;
+  tag: Buffer;
+  hash: string;
+  expiresAt: number;
+}
+
+let verifiedCache: VerifiedCache | null = null;
 
 export function isAdminConfigured(): boolean {
   return Boolean(getSettingValue(KEY_HASH));
@@ -255,8 +263,31 @@ export async function changeAdminCredentials(
   return [];
 }
 
-function cacheKey(username: string, password: string): Buffer {
-  return crypto.createHmac('sha256', authCacheSecret).update(JSON.stringify([username, password])).digest();
+function cacheVerification(username: string, password: string, hash: string, now: number): void {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', authCacheKey, nonce);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify([username, password]), 'utf8'), cipher.final()]);
+  verifiedCache = { ciphertext, nonce, tag: cipher.getAuthTag(), hash, expiresAt: now + AUTH_CACHE_TTL_MS };
+}
+
+function matchesCachedCredentials(entry: VerifiedCache, username: string, password: string): boolean {
+  const credentials = Buffer.from(JSON.stringify([username, password]));
+  if (entry.ciphertext.length !== credentials.length) {
+    credentials.fill(0);
+    return false;
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', authCacheKey, entry.nonce);
+  decipher.setAuthTag(entry.tag);
+  const cached = decipher.update(entry.ciphertext);
+  try {
+    decipher.final();
+    return crypto.timingSafeEqual(cached, credentials);
+  } catch {
+    return false;
+  } finally {
+    cached.fill(0);
+    credentials.fill(0);
+  }
 }
 
 export async function verifyAdmin(username: unknown, password: unknown): Promise<VerifyResult> {
@@ -267,12 +298,11 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
   if (!storedHash || !storedUser) return 'denied';
 
   const now = Date.now();
-  const key = cacheKey(username, password);
   if (
     verifiedCache !== null &&
     verifiedCache.hash === storedHash &&
     verifiedCache.expiresAt > now &&
-    crypto.timingSafeEqual(verifiedCache.key, key)
+    matchesCachedCredentials(verifiedCache, username, password)
   ) {
     return 'ok';
   }
@@ -319,10 +349,10 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
     } catch {
       if (!stillCurrent()) return 'denied';
     }
-    verifiedCache = { key, hash: cacheHash, expiresAt: now + AUTH_CACHE_TTL_MS };
+    cacheVerification(username, password, cacheHash, now);
     return 'ok';
   }
 
-  verifiedCache = { key, hash: storedHash, expiresAt: now + AUTH_CACHE_TTL_MS };
+  cacheVerification(username, password, storedHash, now);
   return 'ok';
 }

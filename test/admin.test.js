@@ -135,6 +135,9 @@ test('admin login supports UTF-8 credentials and the panel handles its own rejec
   const authorization = 'basic ' + Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
   const loggedIn = await adminFetch(adminPort, '/api/stats', { headers: { ...panel, Authorization: authorization } });
   assert.equal(loggedIn.res.status, 200);
+  const wrongAuthorization = 'Basic ' + Buffer.from(`${username}:best:pässword 🔑`, 'utf8').toString('base64');
+  const wrongPassword = await adminFetch(adminPort, '/api/stats', { headers: { ...panel, Authorization: wrongAuthorization } });
+  assert.equal(wrongPassword.res.status, 401, 'a same-length password must not match the warm cache');
   const rotation = await adminFetch(adminPort, '/api/credentials', {
     method: 'POST', headers: { ...panel, Authorization: authorization, 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: 'unusable:name', password }),
