@@ -70,6 +70,8 @@ function readCredentials(
   const pass = typeof password === 'string' ? password : '';
   if (user.length < 3 || user.length > 64) {
     errors.push({ field: 'username', message: 'Username must be 3-64 characters' });
+  } else if (user.includes(':')) {
+    errors.push({ field: 'username', message: 'Username cannot contain a colon' });
   }
   if (pass.length < 8 || pass.length > 200) {
     errors.push({ field: 'password', message: 'Password must be 8-200 characters' });

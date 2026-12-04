@@ -436,6 +436,64 @@ test('honours a REQ limit of 1000 (LocaPeer heartbeat catch-up)', async (t) => {
   client.ws.close();
 });
 
+test('LocaPeer pages through more than 1000 stored events, including timestamp ties', async (t) => {
+  const relay = await startRelay({
+    RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000', AUTHOR_EVENT_LIMIT: '2000',
+  });
+  t.after(() => relay.kill());
+  const publisher = await connect();
+  const reader = await connect();
+  t.after(() => { publisher.ws.close(); reader.ws.close(); });
+
+  const recipient = 'a'.repeat(64);
+  const key = randomBytes(32);
+  const time = Math.floor(Date.now() / 1000);
+  const events = Array.from({ length: 1025 }, (_, i) => makeEvent({
+    kind: 1040, content: String(i), priv: key,
+    createdAt: i === 0 ? time - 1 : time, tags: [['p', recipient]],
+  }));
+  const otherRecipient = makeEvent({
+    kind: 1040, priv: key, createdAt: time, tags: [['p', 'b'.repeat(64)]],
+  });
+  for (const event of [...events, otherRecipient]) publisher.ws.send(JSON.stringify(['EVENT', event]));
+  assert.ok(await waitFor(() => publisher.messages.filter(([verb]) => verb === 'OK').length === events.length + 1, 20000));
+  assert.ok(publisher.messages.filter(([verb]) => verb === 'OK').every(([, , ok]) => ok));
+
+  const filter = { kinds: [1040], '#p': [recipient], since: time - 1, limit: 1000 };
+  const legacy = 'legacy';
+  reader.ws.send(JSON.stringify(['REQ', legacy, filter]));
+  assert.ok(await waitFor(() => reader.messages.some(([verb, id]) => verb === 'EOSE' && id === legacy), 10000));
+  assert.equal(reader.messages.filter(([verb, id]) => verb === 'EVENT' && id === legacy).length, 1000);
+  assert.deepEqual(reader.messages.find(([verb, id]) => verb === 'EOSE' && id === legacy), ['EOSE', legacy]);
+  reader.ws.send(JSON.stringify(['CLOSE', legacy]));
+
+  const received = [];
+  let before;
+  let complete = false;
+  for (let page = 0; page < 100; page++) {
+    const subId = `history-${page}`;
+    reader.ws.send(JSON.stringify(['REQ', subId, { ...filter, locapeer_page: { before } }]));
+    assert.ok(await waitFor(() => reader.messages.some(([verb, id]) => verb === 'EOSE' && id === subId)));
+    const pageEvents = reader.messages.filter(([verb, id]) => verb === 'EVENT' && id === subId);
+    assert.ok(pageEvents.length <= 24, 'one REQ must remain bounded');
+    received.push(...pageEvents.map(([, , event]) => event.id));
+    const [, , continuation] = reader.messages.find(([verb, id]) => verb === 'EOSE' && id === subId);
+    reader.ws.send(JSON.stringify(['CLOSE', subId]));
+    before = continuation.before;
+    if (!before) {
+      assert.equal(pageEvents.length, 0);
+      complete = true;
+      break;
+    }
+    const [, , last] = pageEvents.at(-1);
+    assert.deepEqual(before, { created_at: last.created_at, id: last.id });
+  }
+  assert.equal(complete, true);
+  const expected = events.slice(1).map((event) => event.id).sort().reverse();
+  expected.push(events[0].id);
+  assert.deepEqual(received, expected);
+});
+
 test('NIP-11 advertises NIP-09 and the event size limit', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());

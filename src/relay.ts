@@ -8,7 +8,7 @@ import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirati
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
 import { strike, isBanned, STRIKE } from './bans';
-import { NostrEvent, Filter, Subscription } from './types';
+import { NostrEvent, Filter, HistoryCursor, Subscription } from './types';
 import { settings } from './settings';
 import { log, error } from './log';
 
@@ -380,6 +380,15 @@ function validateFilter(f: unknown): f is Filter {
       if (!isInt(value)) return false;
     } else if (key === 'limit') {
       if (!isInt(value) || value <= 0) return false;
+    } else if (key === 'locapeer_page') {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+      const before = (value as Record<string, unknown>).before;
+      if (before !== undefined) {
+        if (typeof before !== 'object' || before === null || Array.isArray(before)) return false;
+        const { created_at, id } = before as Record<string, unknown>;
+        if (!isInt(created_at) || !Number.isSafeInteger(created_at) || created_at < 0 ||
+            typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) return false;
+      }
     } else if (isTagFilterKey(key)) {
       // NIP-01 tag filters
       if (!isStringArray(value, maxArray)) return false;
@@ -576,6 +585,8 @@ async function streamStoredEvents(
   pages: Generator<NostrEvent[]>
 ): Promise<void> {
   client.streams += 1;
+  const paginated = Boolean(sub.filters[0].locapeer_page);
+  let before: HistoryCursor | undefined;
   try {
     for (;;) {
       // CLOSE, or a new REQ reusing the id, ends this stream.
@@ -607,6 +618,7 @@ async function streamStoredEvents(
             return;
           }
           if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, page[i]]))) return;
+          if (paginated) before = { created_at: page[i].created_at, id: page[i].id };
           held -= sizes[i];
           client.retainedBytes -= sizes[i];
         }
@@ -615,7 +627,11 @@ async function streamStoredEvents(
         client.retainedBytes -= held;
       }
     }
-    send(client.ws, ['EOSE', sub.id]);
+    if (paginated) {
+      send(client.ws, ['EOSE', sub.id, { before }]);
+    } else {
+      send(client.ws, ['EOSE', sub.id]);
+    }
   } catch (err) {
     error(`[!] ${client.ip} stream error:`, err);
     send(client.ws, ['NOTICE', 'error: internal error']);
@@ -654,7 +670,10 @@ function handleReq(client: Client, data: unknown[]): void {
 
   const filters: Filter[] = [];
   for (const raw of rawFilters) {
-    if (!validateFilter(raw)) {
+    if (!validateFilter(raw) || (raw.locapeer_page && (
+      rawFilters.length !== 1 || raw.since === undefined || raw['#p']?.length !== 1 ||
+      !/^[0-9a-f]{64}$/.test(raw['#p'][0])
+    ))) {
       send(client.ws, ['NOTICE', 'invalid: malformed filter']);
       penalize(client, 'malformed messages', STRIKE.malformedMessage);
       return;
@@ -718,6 +737,11 @@ function enforceRateLimit(client: Client, data: unknown): boolean {
       client.floodClosed = true;
       penalize(client, 'message flooding', STRIKE.floodClosed);
     }
+  } else if (Array.isArray(data) && data[0] === 'REQ' && data.length >= 3 && typeof data[1] === 'string') {
+    // LocaPeer replays active subscriptions when it reconnects. A NOTICE alone
+    // would leave it waiting for events and EOSE on a REQ we never registered.
+    send(client.ws, ['NOTICE', 'rate-limited: reconnect to retry subscriptions']);
+    client.ws.close(1013, 'Retry subscriptions');
   } else {
     send(client.ws, ['NOTICE', 'error: rate limit exceeded']);
   }
@@ -725,6 +749,8 @@ function enforceRateLimit(client: Client, data: unknown): boolean {
 }
 
 function handleMessage(client: Client, raw: string): void {
+  if (client.ws.readyState !== WebSocket.OPEN) return;
+
   // Parse before rate limiting so a throttled EVENT can be answered with OK.
   // ws already caps frames at maxPayload, which bounds the parse cost.
   let data: unknown[];
@@ -737,7 +763,12 @@ function handleMessage(client: Client, raw: string): void {
     return;
   }
 
-  if (!enforceRateLimit(client, data)) return;
+  if (!enforceRateLimit(client, data)) {
+    // CLOSE only releases resources. Count it toward the limit, but still
+    // remove the subscription because LocaPeer has already forgotten it.
+    if (Array.isArray(data) && data[0] === 'CLOSE') handleClose(client, data);
+    return;
+  }
 
   if (!Array.isArray(data) || data.length < 2) {
     send(client.ws, ['NOTICE', 'error: message must be a non-empty JSON array']);

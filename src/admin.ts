@@ -124,7 +124,7 @@ function parseBasicAuth(req: http.IncomingMessage): { username: string; password
   // Parse the header manually (no regex) so an attacker-controlled
   // Authorization value cannot trigger super-linear regex backtracking.
   const header = req.headers.authorization ?? '';
-  if (!header.startsWith('Basic ')) return null;
+  if (header.slice(0, 6).toLowerCase() !== 'basic ') return null;
   const encoded = header.slice(6).trim();
   if (!encoded) return null;
   // Buffer.from() decodes base64 leniently and never throws; a decoded value
@@ -504,9 +504,17 @@ export function startAdminServer(): http.Server {
       if (result !== 'ok' || !creds) {
         // Fresh timestamp: the verification above took a while, and the window
         // and lockout have to be measured from when the failure was decided.
-        recordLoginFailure(ip, Date.now());
-        auditLog('login_failure', ip, creds?.username ?? 'unknown');
-        writeHead(res, 401, { 'WWW-Authenticate': 'Basic realm="LocaPeer Relay Administrator"' });
+        if (req.headers.authorization) {
+          recordLoginFailure(ip, Date.now());
+          auditLog('login_failure', ip, creds?.username ?? 'unknown');
+        }
+        // The in-page form handles errors itself. Preserve the standard Basic
+        // challenge for HTTP clients and ordinary browser navigation.
+        if (req.headers['x-locapeer-panel'] === '1') {
+          sendJson(res, 401, { error: 'Invalid username or password' });
+          return;
+        }
+        writeHead(res, 401, { 'WWW-Authenticate': 'Basic realm="LocaPeer Relay Administrator", charset="UTF-8"' });
         res.end('Unauthorized');
         return;
       }

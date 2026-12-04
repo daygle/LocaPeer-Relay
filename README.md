@@ -34,7 +34,7 @@ All settings are environment variables:
 | `IP_CONNECT_BURST` | `10` | Max burst of new connections from a single IP before throttling starts (shared across processes) |
 | `TRUST_CF_CONNECTING_IP` | `1` | Use the real client address from Cloudflare's `CF-Connecting-IP` header for the per-IP limits. Only honoured when the direct peer is a loopback or private address (e.g. the `cloudflared` container), so internet clients can't spoof it. Set to `0` to always use the socket address |
 | `RATE_LIMIT_MESSAGES` | `60` | Max messages per second per connection (token refill rate) |
-| `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts. A connection that keeps sending past its burst is disconnected after `max(10, RATE_LIMIT_BURST)` consecutive throttled messages, which counts as message flooding (5 strikes, see [Auto-ban](#auto-ban)) |
+| `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts. A throttled `REQ` prompts a reconnect so the client can retry its subscriptions. The relay counts reaching `max(10, RATE_LIMIT_BURST)` consecutive throttled messages as flooding (5 strikes, see [Auto-ban](#auto-ban)) |
 | `AUTHOR_EVENT_LIMIT` | `1000` | Max events one author key may publish per window, counted across every connection, IP and relay process sharing the database, so spreading a flood over many addresses does not multiply the allowance. Later events get `OK false "rate-limited:"`. Kind-5 deletions are exempt so an author can always retract events |
 | `AUTHOR_EVENT_WINDOW_SECONDS` | `60` | Fixed window over which `AUTHOR_EVENT_LIMIT` is counted |
 | `AUTOBAN_ENABLED` | `1` | Automatically ban misbehaving IPs (see [Auto-ban](#auto-ban)); `0` disables |
@@ -136,7 +136,14 @@ administrator username and password. The credentials are stored
 (scrypt-hashed with a per-account salt) in the relay database - nothing
 sensitive lives in `.env`. After that, every panel visit requires the login,
 and you can change the username and password at any time under
-**Settings → Administrator Account**.
+**Settings → Administrator Account**. Usernames are 3–64 characters and
+cannot contain a colon. Passwords are 8–200 characters and may contain colons.
+The browser retains the login across reloads in the same tab until you log out
+or close the tab.
+
+Settings save when you leave a field or change a switch. A rejected value is
+marked beside the field. You can correct it in place or use **Retry unsaved
+settings** after a connection problem.
 
 Security notes:
 
@@ -427,9 +434,9 @@ Notes:
 
 ## LocaPeer event kinds
 
-The relay stores all event kinds (0-65535) including LocaPeer's custom ones.
-The table matches `NostrEventKind` in the LocaPeer app, so a LocaPeer client
-subscribes to, and re-publishes, everything this relay accepts:
+The relay accepts Nostr event kinds 0–65535 and applies the standard storage
+rules for each kind. LocaPeer uses the kinds below. It encrypts its application
+payloads before publication, so the relay routes them by event metadata.
 
 | Kind | Name |
 |---|---|
@@ -463,8 +470,30 @@ subscribes to, and re-publishes, everything this relay accepts:
 
 Every LocaPeer subscription uses a `#p` tag filter on the recipient's pubkey
 with `kinds` and `since`; the relay supports those filters (plus `ids`,
-`authors`, `until` and `limit`, with id/author prefixes). A single REQ returns
-at most 1000 events, which is exactly the catch-up `limit` the app asks for.
+`authors`, `until` and `limit`, with id/author prefixes). Standard Nostr
+subscriptions return up to 1,000 stored events. Updated LocaPeer clients page
+through the configured catch-up window for messages, location history and
+control events. Each page holds at most 24 events. Both the app and relay need
+the update to recover more than 1,000 events in one catch-up window.
+
+A paged `REQ` uses one filter with `since`, a single recipient in `#p`, and a
+`locapeer_page` object. Send `{}` for the first page. The third field of `EOSE`
+is a `locapeer_page` object with a `before` cursor (`created_at` and `id`) for
+the next request, or `{}` when the query is exhausted. The cursor is exclusive
+and uses both fields so a page boundary can fall inside a single second. The
+app falls back to a standard `REQ` result with older relays.
+
+The Android composer checks the UTF-8 size of text and its circle envelope
+before sending. If the encrypted event would exceed the default 512 KiB event
+limit, the app keeps the draft so it can be shortened or sent in parts.
+
+LocaPeer can open five subscriptions on one connection, including a live filter
+with 34 kinds. Keep `MAX_SUBS` at 5 or higher and `MAX_FILTER_ARRAY` at 34 or
+higher. The default `RATE_LIMIT_BURST` of 100 gives the app room to replay its
+subscriptions and start sending queued events on reconnect. When a `REQ` is
+throttled, the relay closes the socket with code 1013 so the app can retry all
+active subscriptions. A throttled `CLOSE` still removes its subscription.
+
 Events dated more than 15 minutes ahead of the relay's clock are rejected with
 `invalid: created_at is too far in the future`, so a future timestamp cannot
 outrank real events in ordered results or outlive the retention cutoff.

@@ -17,7 +17,13 @@ export interface Filter {
   limit?: number;
   "#e"?: string[];
   "#p"?: string[];
+  locapeer_page?: { before?: HistoryCursor };
   [key: string]: unknown;
+}
+
+export interface HistoryCursor {
+  created_at: number;
+  id: string;
 }
 
 export interface Subscription {
