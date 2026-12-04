@@ -422,3 +422,41 @@ test('limits one author across connections, whatever address they use', async (t
   b.ws.close();
 });
 
+test('a replay of a stored event does not spend the author quota', async (t) => {
+  const relay = await startRelay({ AUTHOR_EVENT_LIMIT: '2', AUTHOR_EVENT_WINDOW_SECONDS: '60' });
+  t.after(() => relay.kill());
+
+  const client = await connect();
+  const priv = randomBytes(32);
+  const send = async (event) => {
+    const from = client.messages.length;
+    client.ws.send(JSON.stringify(['EVENT', event]));
+    await waitFor(() => client.messages.slice(from).some((m) => m[0] === 'OK' && m[1] === event.id));
+    return client.messages.slice(from).find((m) => m[0] === 'OK' && m[1] === event.id);
+  };
+
+  // The first event spends one of the two units in the window.
+  const first = makeEvent({ priv, content: 'quota replay 1' });
+  assert.equal((await send(first))[2], true, 'the first event should be accepted');
+
+  // A client that reconnects re-sends its whole outbox. The relay already holds
+  // this event, so each replay must be acknowledged without spending quota.
+  for (let i = 0; i < 5; i++) {
+    const replay = await send(first);
+    assert.equal(replay[2], true, 'a replay must be acknowledged');
+    assert.match(replay[3], /duplicate/, 'a replay must be answered as a duplicate');
+  }
+
+  // The second unit is still available, and only now does the limit bite.
+  assert.equal(
+    (await send(makeEvent({ priv, content: 'quota replay 2' })))[2],
+    true,
+    'replays must not have spent the allowance'
+  );
+  const over = await send(makeEvent({ priv, content: 'quota replay 3' }));
+  assert.equal(over[2], false, 'the third distinct event must exceed the quota');
+  assert.match(over[3], /rate-limited/);
+
+  client.ws.close();
+});
+

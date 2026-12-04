@@ -95,6 +95,70 @@ test('an older database is migrated and gets stored event sizes', async (t) => {
   client.ws.close();
 });
 
+test('the size backfill runs once and is skipped on later starts', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `size-backfill-${process.pid}-${Date.now()}.db`);
+
+  const first = await startRelay({}, { dbPath, keepDbFiles: true });
+  t.after(() => first.kill());
+  let event;
+  {
+    const client = await connect();
+    event = makeEvent({ content: 'sized on the first start' });
+    client.ws.send(JSON.stringify(['EVENT', event]));
+    const stored = await waitFor(
+      () => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true),
+      5000
+    );
+    assert.equal(stored, true, 'expected the event to be stored');
+    client.ws.close();
+  }
+
+  // The completed pass is recorded, so later starts skip the scan.
+  const marker = await waitFor(() => {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return db.prepare("SELECT value FROM relay_meta WHERE key = 'event_size_backfill_done'").get()?.value === '1';
+    } finally {
+      db.close();
+    }
+  }, 5000);
+  assert.equal(marker, true, 'expected the completed backfill to be recorded');
+  await first.kill(); // keepDbFiles keeps the database for the restart
+
+  // Drop one size row, as a database written before the size table would have.
+  {
+    const db = new Database(dbPath);
+    db.prepare('DELETE FROM event_sizes WHERE event_id = ?').run(event.id);
+    db.close();
+  }
+
+  const restarted = await startRelay({}, { dbPath, keepDbFiles: true });
+  t.after(async () => {
+    await restarted.kill();
+    for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  // Give a backfill pass ample time to run if the marker were ignored.
+  await wait(1500);
+  const check = new Database(dbPath, { readonly: true });
+  const row = check.prepare('SELECT bytes FROM event_sizes WHERE event_id = ?').get(event.id);
+  check.close();
+  assert.equal(row, undefined, 'a restart must not rescan the events table');
+
+  // The event is still served: a missing size row is treated as the largest
+  // possible frame, not as a reason to drop the event.
+  const client = await connect();
+  client.ws.send(JSON.stringify(['REQ', 'sizecheck', { ids: [event.id] }]));
+  const eose = await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'sizecheck'), 5000);
+  assert.equal(eose, true, 'expected the REQ to finish');
+  const returned = client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'sizecheck');
+  assert.equal(returned.length, 1, 'expected the event to be served without a size row');
+  client.ws.close();
+});
+
 
 // ---------------------------------------------------------------------------
 // Retention

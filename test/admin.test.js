@@ -4,8 +4,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomBytes } = require('node:crypto');
 
-const { makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
+const { TMP_DIR, makeEvent, startRelay, connect, wait, waitFor, noticesOf } = require('./helpers');
 const {
   nextAdminPort,
   adminFetch,
@@ -132,6 +133,59 @@ test('admin API: stats endpoint reflects connections and stored events', async (
   assert.ok(got.body.events >= 1, 'stats should count the stored event');
   assert.equal(typeof got.body.version, 'string', 'expected a version string');
   client.ws.close();
+});
+
+test('admin API: the event count tracks writes from another process and deletions', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `count-${process.pid}-${Date.now()}.db`);
+
+  // Two relay processes sharing one database: the count is cached in relay A but
+  // must still follow writes committed by relay B.
+  const adminA = nextAdminPort();
+  const relayA = await startRelay({ ADMIN_PORT: String(adminA) }, { dbPath, port: 7915 });
+  t.after(() => relayA.kill());
+  const relayB = await startRelay({ ADMIN_PORT: String(nextAdminPort()) }, { dbPath, port: 7916 });
+  t.after(() => relayB.kill());
+  await setupAdmin(adminA);
+  const headers = { Authorization: adminAuth() };
+
+  const countAtA = async () => (await adminFetch(adminA, '/api/stats', { headers })).body.events;
+  const waitForCount = async (expected) => {
+    const deadline = Date.now() + 5000;
+    let seen = await countAtA();
+    while (seen !== expected && Date.now() < deadline) {
+      await wait(100);
+      seen = await countAtA();
+    }
+    return seen;
+  };
+
+  // Read it once so relay A has a cached value (zero) to serve from.
+  assert.equal(await countAtA(), 0, 'expected an empty database');
+
+  const clientB = await connect(7916);
+  const sendFromB = async (event) => {
+    const from = clientB.messages.length;
+    clientB.ws.send(JSON.stringify(['EVENT', event]));
+    const acked = await waitFor(
+      () => clientB.messages.slice(from).some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true),
+      5000
+    );
+    assert.equal(acked, true, 'relay B should store the event');
+  };
+
+  const priv = randomBytes(32);
+  const one = makeEvent({ priv, content: 'count one' });
+  const two = makeEvent({ priv, content: 'count two' });
+  await sendFromB(one);
+  await sendFromB(two);
+  assert.equal(await waitForCount(2), 2, 'relay A must report events stored by relay B');
+
+  // A kind-5 deletion removes its two targets but stores the deletion itself.
+  await sendFromB(makeEvent({ priv, kind: 5, content: '', tags: [['e', one.id], ['e', two.id]] }));
+  assert.equal(await waitForCount(1), 1, 'the count must follow a deletion');
+
+  clientB.ws.close();
 });
 
 test('admin API: stats stream pushes an initial frame and updates on connection changes', async (t) => {
