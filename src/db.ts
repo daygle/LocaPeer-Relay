@@ -251,16 +251,17 @@ const backfillExpirationScan = db.prepare(
   'SELECT rowid AS rid, id, tags FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?'
 );
 
-export function backfillEventExpirations(afterRowid: number, batchSize = 200): { processed: number; lastRowid: number } {
+const backfillExpirationBatch = db.transaction((afterRowid: number, batchSize: number) => {
   const rows = backfillExpirationScan.all(afterRowid, batchSize) as Array<{ rid: number; id: string; tags: string }>;
-  const record = db.transaction(() => {
-    for (const row of rows) {
-      const expiresAt = expirationOf(JSON.parse(row.tags) as string[][]);
-      if (expiresAt !== null) insertEventExpiration.run(row.id, expiresAt);
-    }
-  });
-  record();
+  for (const row of rows) {
+    const expiresAt = expirationOf(JSON.parse(row.tags) as string[][]);
+    if (expiresAt !== null) insertEventExpiration.run(row.id, expiresAt);
+  }
   return { processed: rows.length, lastRowid: rows.length ? rows[rows.length - 1].rid : afterRowid };
+});
+
+export function backfillEventExpirations(afterRowid: number, batchSize = 200): { processed: number; lastRowid: number } {
+  return backfillExpirationBatch.immediate(afterRowid, batchSize);
 }
 
 const insertTag = db.prepare(`
@@ -306,10 +307,12 @@ const findReplaceable = db.prepare(`
 
 // An addressable event matches by its first d tag; an event without one is the
 // empty d address, as in NIP-01.
+const firstIdentifier = `(SELECT json_extract(tag.value, '$[1]') FROM json_each(e.tags) tag
+  WHERE json_extract(tag.value, '$[0]') = 'd' ORDER BY tag.key LIMIT 1)`;
+
 const findAddressable = db.prepare(`
   SELECT e.id, e.created_at FROM events e
-  LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
-  WHERE e.kind = ? AND e.pubkey = ? AND e.id != ? AND COALESCE(t.value, '') = ?
+  WHERE e.kind = ? AND e.pubkey = ? AND e.id != ? AND COALESCE(${firstIdentifier}, '') = ?
   ORDER BY e.created_at DESC, e.id ASC LIMIT 1
 `);
 
@@ -320,19 +323,19 @@ const staleReplaceable = db.prepare(`
 `);
 
 const staleAddressable = db.prepare(`
-  SELECT DISTINCT e.id FROM events e
-  LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
+  SELECT e.id FROM events e
   WHERE e.kind = ? AND e.pubkey = ? AND e.id != ?
     AND (e.created_at < ? OR (e.created_at = ? AND e.id > ?))
-    AND COALESCE(t.value, '') = ?
+    AND COALESCE(${firstIdentifier}, '') = ?
 `);
 
 const deleteEventById = db.prepare('DELETE FROM events WHERE id = ?');
 
-export type SaveResult = 'stored' | 'duplicate' | 'stale';
+export type SaveResult = 'stored' | 'duplicate' | 'stale' | 'deleted' | 'rate-limited';
 
-const storeEvent = db.transaction((event: NostrEvent): SaveResult => {
-  const tags = JSON.stringify(event.tags);
+const storeEvent = db.transaction((event: NostrEvent, allowWrite?: () => boolean): SaveResult => {
+  if (eventExists(event.id)) return 'duplicate';
+  if (isDeleted(event)) return 'deleted';
   const identity = replacementOf(event);
   if (identity) {
     const existing = (identity.d === null
@@ -348,11 +351,12 @@ const storeEvent = db.transaction((event: NostrEvent): SaveResult => {
     }
   }
 
-  const result = insertEvent.run({
+  if (allowWrite && !allowWrite()) return 'rate-limited';
+  const tags = JSON.stringify(event.tags);
+  insertEvent.run({
     ...event,
     tags,
   });
-  if (result.changes === 0) return 'duplicate';
   // This row, and the stale versions dropped below, changed the count.
   invalidateEventCount();
 
@@ -382,11 +386,14 @@ const storeEvent = db.transaction((event: NostrEvent): SaveResult => {
     for (const row of rows) deleteEventById.run(row.id);
   }
 
+  if (event.kind === DELETION_KIND) applyDeletion(event);
   return 'stored';
 });
 
-export function saveEvent(event: NostrEvent): SaveResult {
-  return storeEvent(event) as SaveResult;
+export function saveEvent(event: NostrEvent, allowWrite?: () => boolean): SaveResult {
+  // Lock before reading, so other processes cannot publish between a deletion
+  // check and its write, or observe a deletion before it has been applied.
+  return storeEvent.immediate(event, allowWrite);
 }
 
 // LocaPeer's heartbeat catch-up asks for up to 1000 events in one REQ; a
@@ -428,24 +435,36 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
 // CLOSEs on other connections while this one is still streaming.
 const SCAN_WINDOW_ROWS = 50;
 
-// Serialized size of a stored event, used for the relay's retained-byte
-// accounting. The same size is stored in `event_sizes` (see the migration and
-// `saveEvent`), so the reader can size a page without reading event bodies.
-export function eventBytes(event: NostrEvent): number {
-  let tags = 0;
-  for (const tag of event.tags) {
-    for (const part of tag) tags += part.length;
-  }
-  return Buffer.byteLength(event.content) + tags + FRAME_OVERHEAD_BYTES;
-}
-
-// A row measured by the sizing scan: its id and sort key plus the bytes it will
-// take. Only these survive between pages, so a window of candidates costs a few
-// KB per stream instead of holding event bodies.
+// A row measured by the sizing scan. Only this metadata survives between pages.
 interface EventCandidate {
   id: string;
-  createdAt: number;
   size: number;
+}
+
+export interface StoredEvent {
+  event: NostrEvent;
+  bytes: number;
+  expiresAt: number | null;
+}
+
+function hydratePage(picked: EventCandidate[], seen: Set<string>): StoredEvent[] {
+  const ids = picked.map(({ id }) => id);
+  const rows = prepare(`
+    SELECT e.*, x.expires_at FROM events e LEFT JOIN event_expirations x ON x.event_id = e.id
+    WHERE e.id IN (${ids.map(() => '?').join(',')})
+  `).all(...ids) as (Omit<NostrEvent, 'tags'> & { tags: string; expires_at: number | null })[];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const page: StoredEvent[] = [];
+  for (const { id, size } of picked) {
+    const row = byId.get(id);
+    if (!row) continue;
+    const { tags, expires_at, ...event } = row;
+    const parsedTags = JSON.parse(tags) as string[][];
+    seen.add(id);
+    page.push({ event: { ...event, tags: parsedTags }, bytes: size, expiresAt: expires_at ?? expirationOf(parsedTags) });
+    if (seen.size >= MAX_QUERY_LIMIT) break;
+  }
+  return page;
 }
 
 // Stream a REQ result set page by page, newest first. Each filter keeps its own
@@ -459,17 +478,19 @@ interface EventCandidate {
 // are hydrated. That way a mixed filter cannot hand back 50 huge events because
 // the previous page happened to be small.
 //
-// Measuring a row means touching its content, so candidates that do not fit are
-// kept in `pending` for the next page rather than being scanned again. Each row's
-// body is read once to measure it and once to send it, instead of once per page
-// attempt (which was up to ~50x for a page that only fits a few large events).
+// Candidates that do not fit keep their cached size in `pending` for the next
+// page. Only picked rows are hydrated, and a sent row can be released while the
+// rest of the page is still streaming.
 export function* iterateEventPages(
   filters: Filter[],
   pageBudget: () => number
-): Generator<NostrEvent[]> {
+): Generator<StoredEvent[]> {
   const seen = new Set<string>();
 
   for (const filter of filters) {
+    const tagFilters = Object.entries(filter).filter(([key]) => isTagFilterKey(key)) as Array<[string, string[]]>;
+    if ([filter.ids, filter.authors, filter.kinds, ...tagFilters.map(([, values]) => values)]
+      .some((values) => values?.length === 0)) continue;
     const cap = filter.locapeer_page ? HISTORY_PAGE_LIMIT : MAX_QUERY_LIMIT;
     const limit = Math.min(filter.limit ?? cap, cap);
     let fetched = 0;
@@ -481,10 +502,6 @@ export function* iterateEventPages(
     // Read the next window of candidates, newest first, continuing after the
     // last row already measured. Returns false when the filter is exhausted.
     const fillPending = (): boolean => {
-      // Params for the JOIN clauses and the WHERE clause are collected
-      // separately because JOINs appear before WHERE in the SQL text, and
-      // positional placeholders are bound in that textual order.
-      const joinParams: (string | number)[] = [];
       const whereParams: (string | number)[] = [];
       const conditions: string[] = [];
 
@@ -516,16 +533,15 @@ export function* iterateEventPages(
       conditions.push('NOT EXISTS (SELECT 1 FROM event_expirations x WHERE x.event_id = e.id AND x.expires_at <= ?)');
       whereParams.push(Math.floor(Date.now() / 1000));
 
-      const tagFilters = Object.entries(filter).filter(([k]) => isTagFilterKey(k));
-      const tagJoins: string[] = [];
-      tagFilters.forEach(([key, vals], i) => {
-        const tagName = key.slice(1);
-        const alias = `t${i}`;
-        const values = vals as string[];
-        tagJoins.push(
-          `JOIN tags ${alias} ON ${alias}.event_id = e.id AND ${alias}.name = ? AND ${alias}.value IN (${values.map(() => '?').join(',')})`
-        );
-        joinParams.push(tagName, ...values);
+      tagFilters.forEach(([key, values], i) => {
+        const match = `t.name = ? AND t.value IN (${values.map(() => '?').join(',')})`;
+        // Use the (name, value) index to find candidate IDs. Additional tag
+        // filters only need to prove membership, so matching tag rows cannot
+        // multiply each other or consume separate result slots.
+        conditions.push(i === 0
+          ? `e.id IN (SELECT t.event_id FROM tags t WHERE ${match})`
+          : `EXISTS (SELECT 1 FROM tags t WHERE t.event_id = e.id AND ${match})`);
+        whereParams.push(key.slice(1), ...values);
       });
 
       if (cursor) {
@@ -539,9 +555,9 @@ export function* iterateEventPages(
       // sends (in the hydrate query below) instead of one to measure and one to
       // send them.
       const sql = `SELECT e.id, e.created_at, s.bytes AS size_bytes
-        FROM events e LEFT JOIN event_sizes s ON s.event_id = e.id ${tagJoins.join(' ')} ${where}
+        FROM events e LEFT JOIN event_sizes s ON s.event_id = e.id ${where}
         ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
-      const params = [...joinParams, ...whereParams, Math.min(SCAN_WINDOW_ROWS, limit - fetched)];
+      const params = [...whereParams, Math.min(SCAN_WINDOW_ROWS, limit - fetched)];
       const rows = prepare(sql).all(...params) as {
         id: string;
         created_at: number;
@@ -550,25 +566,10 @@ export function* iterateEventPages(
       if (!rows.length) return false;
 
       cursor = { createdAt: rows[rows.length - 1].created_at, id: rows[rows.length - 1].id };
-      // An event whose tag appears twice with a value the filter matches (or an
-      // event matching two values of one filter) is returned once per matching
-      // tag row by the JOIN, so the window is deduped by id. Without this the
-      // same event is hydrated twice and sent twice on one subscription, which
-      // NIP-01 does not allow.
-      const windowIds = new Set<string>();
-      pending = [];
-      for (const row of rows) {
-        if (seen.has(row.id) || windowIds.has(row.id)) continue;
-        windowIds.add(row.id);
-        pending.push({
-          id: row.id,
-          createdAt: row.created_at,
-          // Events written before the size table existed have no row there
-          // until the backfill reaches them; treat them as the largest possible
-          // frame so the page budget still holds.
-          size: row.size_bytes ?? UNKNOWN_EVENT_BYTES,
-        });
-      }
+      pending = rows.map((row) => ({
+        id: row.id,
+        size: row.size_bytes ?? UNKNOWN_EVENT_BYTES,
+      }));
       return true;
     };
 
@@ -583,9 +584,13 @@ export function* iterateEventPages(
       while (fetched < limit) {
         if (!pending.length) {
           if (!fillPending()) break;
-          if (!pending.length) continue; // the whole window was already returned
         }
         const candidate = pending[0];
+        if (seen.has(candidate.id)) {
+          pending.shift();
+          fetched += 1;
+          continue;
+        }
         if (picked.length > 0 && used + candidate.size > budget) break;
         pending.shift();
         picked.push(candidate);
@@ -594,21 +599,7 @@ export function* iterateEventPages(
       }
       if (!picked.length) break;
 
-      const ids = picked.map((candidate) => candidate.id);
-      const hydrated = prepare(
-        `SELECT * FROM events WHERE id IN (${ids.map(() => '?').join(',')})`
-      ).all(...ids) as (Omit<NostrEvent, 'tags'> & { tags: string })[];
-      const byId = new Map(hydrated.map((row) => [row.id, row]));
-
-      const page: NostrEvent[] = [];
-      for (const id of ids) {
-        const row = byId.get(id);
-        if (!row) continue; // deleted by a NIP-09 event between the two reads
-        const event = { ...row, tags: JSON.parse(row.tags) };
-        seen.add(id);
-        page.push(event);
-        if (seen.size >= MAX_QUERY_LIMIT) break;
-      }
+      const page = hydratePage(picked, seen);
       if (page.length) yield page;
       if (seen.size >= MAX_QUERY_LIMIT) return;
     }
@@ -637,9 +628,8 @@ const deleteReferencedEvent = db.prepare(
 const deleteReferencedAddress = db.prepare(`
   DELETE FROM events WHERE id IN (
     SELECT e.id FROM events e
-    LEFT JOIN tags t ON t.event_id = e.id AND t.name = 'd'
     WHERE e.kind = ? AND e.pubkey = ? AND e.created_at <= ? AND e.kind != ${DELETION_KIND}
-      AND (? IS NULL OR COALESCE(t.value, '') = ?)
+      AND (? IS NULL OR COALESCE(${firstIdentifier}, '') = ?)
   )
 `);
 const eventExistsStmt = db.prepare('SELECT 1 FROM events WHERE id = ?');
@@ -677,7 +667,7 @@ function parseAddress(value: string): { kind: number; pubkey: string; d: string 
   if (first <= 0 || second < 0) return null;
   const kind = Number(value.slice(0, first));
   const pubkey = value.slice(first + 1, second);
-  if (!Number.isInteger(kind) || kind < 0 || pubkey.length !== 64) return null;
+  if (!Number.isInteger(kind) || kind < 0 || String(kind) !== value.slice(0, first) || pubkey.length !== 64) return null;
   return { kind, pubkey, d: value.slice(second + 1) };
 }
 
@@ -688,7 +678,7 @@ function addressOf(event: NostrEvent): string | null {
   return `${identity.kind}:${identity.pubkey}:${identity.d ?? ''}`;
 }
 
-export const applyDeletion = db.transaction((event: NostrEvent): number => {
+function applyDeletion(event: NostrEvent): void {
   let deleted = 0;
   for (const tag of event.tags) {
     if (tag[0] === 'e' && typeof tag[1] === 'string') {
@@ -699,14 +689,14 @@ export const applyDeletion = db.transaction((event: NostrEvent): number => {
       // ones: "a" is not a way to wipe every event of an arbitrary kind.
       if (!address || address.pubkey !== event.pubkey || !isReplaceableKind(address.kind)) continue;
       const d = address.kind >= ADDRESSABLE_MIN && address.kind < ADDRESSABLE_MAX ? address.d : null;
+      if (d === null && address.d !== '') continue;
       deleted += deleteReferencedAddress.run(address.kind, address.pubkey, event.created_at, d, d).changes;
     }
   }
   if (deleted > 0) invalidateEventCount();
-  return deleted;
-}) as (event: NostrEvent) => number;
+}
 
-export function isDeleted(event: NostrEvent): boolean {
+function isDeleted(event: NostrEvent): boolean {
   if (event.kind === DELETION_KIND) return false;
   if (deletionExists.get(event.id, event.pubkey) != null) return true;
   const address = addressOf(event);
@@ -990,7 +980,7 @@ export function setSettingValue(key: string, value: string): void {
 // land together: an admin account's username and hash must never be written
 // apart, or a crash between them leaves the panel half-configured.
 export function runInTransaction<T>(fn: () => T): T {
-  return db.transaction(fn)();
+  return db.transaction(fn).immediate();
 }
 
 export function getSettingsRows(): Array<[string, string]> {

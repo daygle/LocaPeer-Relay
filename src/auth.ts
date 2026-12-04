@@ -230,7 +230,8 @@ export async function changeAdminCredentials(
 ): Promise<SetupError[]> {
   const { user, pass, errors } = readCredentials(username, password);
   if (errors.length > 0) return errors;
-  if (!isAdminConfigured()) {
+  const previousHash = getSettingValue(KEY_HASH);
+  if (!previousHash) {
     return [{ field: 'username', message: 'Administrator account not configured' }];
   }
 
@@ -240,23 +241,26 @@ export async function changeAdminCredentials(
   } catch {
     return [{ ...BUSY_HASH_ERROR }];
   }
-  runInTransaction(() => {
+  const changed = runInTransaction(() => {
+    if (getSettingValue(KEY_HASH) !== previousHash) return false;
     setSettingValue(KEY_USERNAME, user);
     setSettingValue(KEY_HASH, stored);
+    return true;
   });
+  if (!changed) return [{ field: 'username', message: 'Administrator credentials changed; log in again' }];
   verifiedCache = null;
   return [];
 }
 
 function cacheKey(username: string, password: string): string {
-  return crypto.createHash('sha256').update(`${username}\u0000${password}`).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify([username, password])).digest('hex');
 }
 
 export async function verifyAdmin(username: unknown, password: unknown): Promise<VerifyResult> {
   if (typeof username !== 'string' || typeof password !== 'string') return 'denied';
 
-  const storedUser = getSettingValue(KEY_USERNAME);
   const storedHash = getSettingValue(KEY_HASH);
+  const storedUser = getSettingValue(KEY_USERNAME);
   if (!storedHash || !storedUser) return 'denied';
 
   const now = Date.now();
@@ -290,6 +294,9 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
     return err instanceof HashQueueFullError ? 'busy' : 'denied';
   }
   if (!crypto.timingSafeEqual(given, expected)) return 'denied';
+  const stillCurrent = (): boolean =>
+    getSettingValue(KEY_USERNAME) === storedUser && getSettingValue(KEY_HASH) === storedHash;
+  if (!stillCurrent()) return 'denied';
 
   // The password is known now, so an older (cheaper) hash is replaced with one
   // at the current cost without asking for the password again. A failed hash or
@@ -298,13 +305,16 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
     let cacheHash = storedHash;
     try {
       const upgraded = await hashPassword(password);
-      // Another request may have upgraded the same record while this one was
-      // hashing. Both records are valid for this password, so losing the race
-      // only costs a cache miss.
-      if (getSettingValue(KEY_HASH) === storedHash) setSettingValue(KEY_HASH, upgraded);
-      cacheHash = getSettingValue(KEY_HASH) ?? upgraded;
+      const upgradedCurrent = runInTransaction(() => {
+        if (!stillCurrent()) return false;
+        setSettingValue(KEY_HASH, upgraded);
+        return true;
+      });
+      // A concurrent credential change requires fresh authentication.
+      if (!upgradedCurrent) return 'denied';
+      cacheHash = upgraded;
     } catch {
-      // keep the old record
+      if (!stillCurrent()) return 'denied';
     }
     verifiedCache = { key, hash: cacheHash, expiresAt: now + AUTH_CACHE_TTL_MS };
     return 'ok';

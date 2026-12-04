@@ -1,12 +1,11 @@
 # Wrapper around the official cloudflared image so the tunnel token can be
 # managed from the relay's admin panel. The stock image is distroless (no
-# shell), so we base on Alpine and add an entrypoint that sources
+# shell), so we base on Alpine and add an entrypoint that reads
 # /data/tunnel.env - the file the relay writes when the token is saved in
 # the admin panel - before launching cloudflared.
 
 # Bumping this base is safe: no packages are installed and the image only uses
-# busybox sh, chmod and exec (entrypoint.sh is POSIX: set -a, '.', [ -f ],
-# exec), while cloudflared is copied in and built upstream with CGO_ENABLED=0 -
+# busybox sh, chmod and exec, while cloudflared is copied in and built upstream with CGO_ENABLED=0 -
 # a static Go binary, so no musl ABI ties the image to an Alpine release. The
 # process runs as numeric uid 65532, so nothing depends on Alpine's user
 # database either. 3.25 is the current stable series (3.25.0, 2026-12-03); pin

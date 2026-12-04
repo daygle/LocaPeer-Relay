@@ -42,8 +42,10 @@ test('replaceable and addressable events keep only the newest version', async (t
   assert.equal((await publish(addrOld))[2], true);
   const addrNew = makeEvent({ kind: 30000, createdAt: now, priv, tags: [['d', 'settings']], content: 'v2' });
   assert.equal((await publish(addrNew))[2], true);
-  const addrOther = makeEvent({ kind: 30000, createdAt: now, priv, tags: [['d', 'other']], content: 'other' });
+  const addrOther = makeEvent({ kind: 30000, createdAt: now + 1, priv, tags: [['d', 'other'], ['d', 'settings']], content: 'other' });
   assert.equal((await publish(addrOther))[2], true);
+  const addrEmpty = makeEvent({ kind: 30000, createdAt: now + 2, priv, tags: [['d'], ['d', 'settings']], content: 'empty' });
+  assert.equal((await publish(addrEmpty))[2], true);
 
   // A created_at tie goes to the lowest id, whichever order they arrive in.
   const tie = now + 1;
@@ -66,7 +68,7 @@ test('replaceable and addressable events keep only the newest version', async (t
 
   assert.deepEqual(
     served.map((e) => e.id).sort(),
-    [newProfile.id, lowId.id, addrNew.id, addrOther.id].sort(),
+    [newProfile.id, lowId.id, addrNew.id, addrOther.id, addrEmpty.id].sort(),
     'only the newest version of each identity may be served'
   );
 });

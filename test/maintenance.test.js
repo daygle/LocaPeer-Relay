@@ -254,7 +254,7 @@ test('retention keeps kind-5 deletions so a deleted event cannot come back', asy
   const filler = makeEvent({ priv, createdAt: old, content: 'ordinary old note' });
   const deletion = makeEvent({ priv, kind: 5, createdAt: old, tags: [['e', target.id]] });
 
-  // Seed through the relay's own storage layer, applying the deletion, then run
+  // Seed through the relay's own storage layer, which applies the deletion, then run
   // retention's prune exactly as the relay's hourly pass does.
   const script = `
     const db = require(${JSON.stringify(path.join(__dirname, '..', 'dist', 'db.js'))});
@@ -264,13 +264,13 @@ test('retention keeps kind-5 deletions so a deleted event cannot come back', asy
     db.saveEvent(target);
     db.saveEvent(filler);
     db.saveEvent(deletion);
-    db.applyDeletion(deletion);
     const pruned = db.pruneOldEventsBatch(${Math.floor(Date.now() / 1000) - 30 * 86400}, 500);
     console.log(JSON.stringify({
       pruned,
       targetLeft: db.eventExists(target.id),
       fillerLeft: db.eventExists(filler.id),
       deletionLeft: db.eventExists(deletion.id),
+      replay: db.saveEvent(target),
     }));
   `;
   const child = spawnSync(process.execPath, ['-e', script], {
@@ -284,6 +284,7 @@ test('retention keeps kind-5 deletions so a deleted event cannot come back', asy
   assert.equal(result.pruned, 1, 'expected retention to prune only the ordinary old event');
   assert.equal(result.fillerLeft, false, 'the ordinary old event should be pruned');
   assert.equal(result.targetLeft, false, 'the deleted event should already be gone');
+  assert.equal(result.replay, 'deleted', 'the deletion must still block replay after retention');
   assert.equal(result.deletionLeft, true, 'the kind-5 deletion must outlive the retention window');
 
   // With the tombstone intact, the deleted event is still refused after a

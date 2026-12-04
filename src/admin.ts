@@ -174,15 +174,18 @@ function buildCsp(nonce: string): string {
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks: Buffer[] = [];
+    let bytes = 0;
     req.on('data', (chunk: Buffer) => {
-      body += chunk.toString('utf8');
-      if (body.length > 1024 * 1024) {
+      bytes += chunk.length;
+      if (bytes > 1024 * 1024) {
         reject(new Error('Request body too large'));
         req.destroy();
+        return;
       }
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => resolve(Buffer.concat(chunks, bytes).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -286,6 +289,10 @@ function broadcastStats(): void {
     const frame = `event: stats\ndata: ${JSON.stringify(getStats())}\n\n`;
     for (const res of sseClients) {
       try {
+        if (res.writableNeedDrain) {
+          res.destroy();
+          continue;
+        }
         res.write(frame);
       } catch {
         // The 'close' handler removes dead clients; ignore write failures.
