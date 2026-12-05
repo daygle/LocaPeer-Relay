@@ -156,7 +156,11 @@ export async function getConnectorState(refresh = false): Promise<ConnectorState
     running,
     managed,
     latest: check.version,
-    updateAvailable: Boolean(check.version && check.version !== current),
+    // Only offer an update when something reports what is running. After a
+    // reset the panel knows neither the installed nor the running version, and
+    // the image's bundled binary may already be the latest release, so
+    // offering it would be a pointless reinstall.
+    updateAvailable: Boolean(check.version && current && check.version !== current),
     error: check.error,
   };
 }

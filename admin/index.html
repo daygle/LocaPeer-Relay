@@ -1043,16 +1043,30 @@ function renderConnector() {
     reset.hidden = true;
     return;
   }
+  // "Running" is what the connector reports; without it the panel says so
+  // instead of waiting forever, and borrows the tunnel state to explain why.
+  const current = state.running || state.managed;
   const parts = [];
   if (state.running) parts.push('Running ' + state.running + '.');
-  else if (state.managed) parts.push('Installed ' + state.managed + '; waiting for the connector to restart.');
-  else parts.push('No connector version reported yet.');
+  else if (state.managed) {
+    parts.push('Installed ' + state.managed + ', but the connector has not reported the version it is running.');
+  } else {
+    parts.push('The connector has not reported the version it is running.');
+  }
   if (state.latest) parts.push('Latest release ' + state.latest + '.');
+  if (!state.running && state.tunnel) {
+    if (state.tunnel.state === 'unreachable') parts.push('The connector container is not running or cannot be reached.');
+    else if (state.tunnel.state === 'disconnected') parts.push('It is running but the tunnel is not connected.');
+    else if (state.tunnel.state === 'not_configured') parts.push('No tunnel token is saved.');
+    else if (state.tunnel.reason) parts.push(state.tunnel.reason);
+  }
   if (state.error) parts.push(state.error);
   summary.textContent = parts.join(' ');
-  chip.textContent = state.latest ? (state.updateAvailable ? 'Update Available' : 'Up to Date') : '';
-  update.hidden = !(state.latest && state.updateAvailable);
-  if (state.latest) update.textContent = 'Update to ' + state.latest;
+  chip.textContent = state.latest
+    ? state.updateAvailable ? 'Update Available' : current ? 'Up to Date' : 'Version Unknown'
+    : '';
+  update.hidden = !state.updateAvailable;
+  if (state.updateAvailable) update.textContent = 'Update to ' + state.latest;
   reset.hidden = !state.managed;
 }
 

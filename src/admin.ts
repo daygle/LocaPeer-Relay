@@ -7,8 +7,8 @@ import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countL
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { getRecentIssues, log, error } from './log';
-import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector } from './connector';
-import { getTunnelStatus, startTunnelMonitor } from './tunnel';
+import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector, type ConnectorState } from './connector';
+import { getTunnelStatus, startTunnelMonitor, type TunnelStatus } from './tunnel';
 
 // The admin panel is meant to be reachable only from your internal network:
 // publish this port on the host (compose does this) and do NOT route it
@@ -210,6 +210,12 @@ const VERSION = readVersion();
 
 function getVersion(): string {
   return VERSION;
+}
+
+// The connector's version report comes from the tunnel container, so when it
+// is missing the tunnel status explains why (not running, not connected).
+function connectorResponse(state: ConnectorState): ConnectorState & { tunnel: TunnelStatus } {
+  return { ...state, tunnel: getTunnelStatus() };
 }
 
 // Settings whose values must never be written to the audit log or echoed back
@@ -610,7 +616,7 @@ export function startAdminServer(): http.Server {
 
       if (req.method === 'GET' && pathname === '/api/connector') {
         const refresh = new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1';
-        sendJson(res, 200, await getConnectorState(refresh));
+        sendJson(res, 200, connectorResponse(await getConnectorState(refresh)));
         return;
       }
 
@@ -623,7 +629,7 @@ export function startAdminServer(): http.Server {
         try {
           const state = await installConnector(body.version);
           auditLog('connector_update', ip, state.managed ?? '');
-          sendJson(res, 200, state);
+          sendJson(res, 200, connectorResponse(state));
         } catch (err) {
           if (!(err instanceof ConnectorError)) throw err;
           sendJson(res, err.status, { error: err.message });
@@ -635,7 +641,7 @@ export function startAdminServer(): http.Server {
         try {
           const state = await resetConnector();
           auditLog('connector_reset', ip, '');
-          sendJson(res, 200, state);
+          sendJson(res, 200, connectorResponse(state));
         } catch (err) {
           if (!(err instanceof ConnectorError)) throw err;
           sendJson(res, err.status, { error: err.message });

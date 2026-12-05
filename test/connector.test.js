@@ -82,8 +82,11 @@ test('admin API: connector update checks GitHub, verifies the download and repor
   assert.equal(before.res.status, 200);
   assert.equal(before.body.latest, TEST_VERSION, 'expected the latest release from GitHub');
   assert.equal(before.body.managed, null, 'nothing installed yet');
-  assert.equal(before.body.updateAvailable, true);
   assert.equal(before.body.running, null, 'the fake connector reports nothing');
+  // Nothing reports a version, so there is nothing to compare the latest
+  // release with: the image's bundled binary may already be it.
+  assert.equal(before.body.updateAvailable, false, 'no update is offered without a current version');
+  assert.equal(typeof before.body.tunnel.state, 'string', 'the tunnel state explains the missing report');
 
   const installed = await adminFetch(adminPort, '/api/connector', {
     method: 'POST',
@@ -113,6 +116,13 @@ test('admin API: connector update checks GitHub, verifies the download and repor
   assert.equal(reset.body.managed, null);
   assert.equal(fs.existsSync(versionFile), false, 'reset removes the installed version marker');
   assert.equal(fs.existsSync(binary), false, 'reset removes the downloaded release too');
+
+  // The "Use Image Default" case: with no report left, the panel must not offer
+  // to install the release the image may already contain.
+  fs.rmSync(path.join(dir, 'running'));
+  const cleared = await adminFetch(adminPort, '/api/connector', { headers });
+  assert.equal(cleared.body.running, null);
+  assert.equal(cleared.body.updateAvailable, false);
 });
 
 test('admin API: connector update refuses bad versions and checksum mismatches', async (t) => {

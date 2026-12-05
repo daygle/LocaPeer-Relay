@@ -544,7 +544,10 @@ Notes:
   the tunnel container then restarts on it, so no `docker compose` command and
   no Docker access are needed. Updating drops tunnel connections for a few
   seconds. Rebuilding the cloudflared image remains the way to change the
-  pinned fallback binary, and `Use Image Default` returns to it.
+  pinned fallback binary, and `Use Image Default` returns to it. While the
+  connector has not reported the version it is running, the panel says so
+  (with the tunnel state as context) and offers no update, because it cannot
+  know whether the image already has the latest release.
 - The dashboard reports the tunnel's real state: **Connected** only while
   cloudflared's `/ready` endpoint answers, the version the connector reports
   running, and the last error it logged. A saved token alone never shows as
