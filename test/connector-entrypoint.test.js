@@ -108,6 +108,7 @@ test('connector entrypoint: a newer installed release runs instead of the bundle
   assert.equal(await waitFor(() => run.starts('installed') === 1), true, run.output());
   assert.equal(await waitFor(() => run.running() === '2099.1.2'), true, 'reports the installed version');
   assert.equal(run.starts('baked'), 0, 'the bundled binary must not start first');
+  assert.match(run.output(), /\[entrypoint\] starting cloudflared 2099\.1\.2/, 'names the version it runs');
   assert.equal(await stop(run), 0, 'SIGTERM exits cleanly');
 });
 

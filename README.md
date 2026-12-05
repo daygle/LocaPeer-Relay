@@ -548,6 +548,13 @@ Notes:
   connector has not reported the version it is running, the panel says so
   (with the tunnel state as context) and offers no update, because it cannot
   know whether the image already has the latest release.
+- Rebuilding an image does not replace a running container: Compose compares
+  the service config, not the image, so `docker compose up -d` keeps the old
+  one. After `docker compose build`, recreate the services with
+  `docker compose --profile tunnel up -d --force-recreate relay cloudflared`.
+  Without it the tunnel keeps running the previous entrypoint, which never
+  writes its report to `/connector` - the connector then looks silent in the
+  panel and panel-installed releases are never executed.
 - The dashboard reports the tunnel's real state: **Connected** only while
   cloudflared's `/ready` endpoint answers, the version the connector reports
   running, and the last error it logged. A saved token alone never shows as

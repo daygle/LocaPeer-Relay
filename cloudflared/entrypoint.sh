@@ -200,6 +200,7 @@ token=$(current_token)
 select_connector
 RUNNING_BIN=$RUN_BIN
 RUNNING_VERSION=$RUN_VERSION
+echo "[entrypoint] starting cloudflared ${RUNNING_VERSION:-unknown}"
 start "$@"
 report_version "$RUNNING_VERSION"
 write_status
