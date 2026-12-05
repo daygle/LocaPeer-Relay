@@ -139,6 +139,11 @@ test('connector entrypoint: removing the installed release falls back to the bun
 
   fs.rmSync(box.versionFile);
   assert.equal(await waitFor(() => run.starts('baked') === 1), true, run.output());
+  assert.match(
+    run.output(),
+    /restarting cloudflared 2026\.12\.0/,
+    'the restart line names the version it switches to'
+  );
   assert.equal(await waitFor(() => run.running() === '2026.12.0'), true, 'reports the bundled version');
   assert.equal(await stop(run), 0, 'SIGTERM exits cleanly');
 });

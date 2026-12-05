@@ -210,7 +210,7 @@ while [ -n "$child" ]; do
   next_token=$(current_token)
   select_connector
   if [ "$next_token" != "$token" ] || [ "$RUN_BIN" != "$RUNNING_BIN" ] || [ "$RUN_VERSION" != "$RUNNING_VERSION" ]; then
-    echo "[entrypoint] connector configuration changed, restarting cloudflared"
+    echo "[entrypoint] connector configuration changed, restarting cloudflared ${RUN_VERSION:-unknown}"
     token=$next_token
     RUNNING_BIN=$RUN_BIN
     RUNNING_VERSION=$RUN_VERSION
