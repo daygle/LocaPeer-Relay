@@ -170,7 +170,6 @@ function upgradeOutcome(headers = {}) {
 
 module.exports = {
   PORT,
-  DIST_INDEX,
   TMP_DIR,
   makeEvent,
   startRelay,
