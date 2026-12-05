@@ -1003,7 +1003,7 @@ export function getSettingsRows(): Array<[string, string]> {
 // are skipped.
 let eventCountCache: { dataVersion: number; value: number } | null = null;
 
-export function invalidateEventCount(): void {
+function invalidateEventCount(): void {
   eventCountCache = null;
 }
 

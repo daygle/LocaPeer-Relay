@@ -637,7 +637,7 @@ function streamPageBudget(client: Client): number {
   return Math.max(1, Math.floor(available / streams));
 }
 
-function dropSlowConsumer(client: Client, sub: Subscription): void {
+function dropSlowConsumer(client: Client): void {
   warn(`Slow consumer at ${clientAddressForLog(client.ip)}; dropping connection`);
   try {
     client.ws.terminate();
@@ -666,7 +666,7 @@ async function streamStoredEvents(
         client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
         !(await waitForSendBuffer(client.ws))
       ) {
-        dropSlowConsumer(client, sub);
+        dropSlowConsumer(client);
         return;
       }
 
@@ -685,7 +685,7 @@ async function streamStoredEvents(
             client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
             !(await waitForSendBuffer(client.ws))
           ) {
-            dropSlowConsumer(client, sub);
+            dropSlowConsumer(client);
             return;
           }
           // A CLOSE or replacement could arrive while the buffer was draining.
