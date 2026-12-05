@@ -234,8 +234,7 @@ export const SETTING_DEFS: SettingDef[] = [
     group: 'Cloudflare Tunnel',
     label: 'Cloudflare Tunnel Token',
     secret: true,
-    applyNote: 'docker compose restart cloudflared',
-    help: 'Written to tunnel.env next to the database so the cloudflared container picks it up on its next start.',
+    help: 'Written to tunnel.env next to the database. The bundled cloudflared container re-reads it and restarts the connector within a few seconds; a connector started outside this compose file needs its own restart.',
   },
   {
     key: 'RETENTION_DAYS',

@@ -83,7 +83,11 @@ authentication, authorization, or encryption at the relay level:
   immediately. The panel is plain HTTP, so restrict it to your trusted LAN.
   Settings are stored in plaintext in the database, including the Cloudflare
   tunnel token, so restrict access to the database file and the `tunnel.env`
-  file it writes.
+  file it writes. The panel can also download a cloudflared release when an
+  administrator asks it to: the download is accepted only when it matches the
+  SHA-256 digest GitHub publishes for that release, it is written to the
+  `connector-data` volume (never the database volume), and the relay still has
+  no Docker or host access.
 - **Tune the limits for your expected load** (`MAX_SUBS`, `MAX_FILTERS`,
   `MAX_EVENT_TAGS`, `MAX_EVENT_SIZE`, `MAX_FILTER_ARRAY`,
   `MAX_CONNECTIONS`, `MAX_CONNECTIONS_PER_IP`, `IP_CONNECT_RATE`,

@@ -7,6 +7,7 @@ import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countL
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { getRecentIssues, log, error } from './log';
+import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector } from './connector';
 
 // The admin panel is meant to be reachable only from your internal network:
 // publish this port on the host (compose does this) and do NOT route it
@@ -334,6 +335,9 @@ setInterval(() => {
 }, SSE_HEARTBEAT_MS).unref();
 
 export function startAdminServer(): http.Server {
+  // Prepare the volume shared with the connector before the panel can offer an
+  // update or read the version the connector reports.
+  ensureConnectorDir();
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url ?? '/').split('?')[0];
     try {
@@ -592,6 +596,41 @@ export function startAdminServer(): http.Server {
           return;
         }
         sendJson(res, 200, { values: settings.snapshot(), sources: settings.sourceSnapshot() });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/connector') {
+        const refresh = new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1';
+        sendJson(res, 200, await getConnectorState(refresh));
+        return;
+      }
+
+      // Download a cloudflared release into the volume the tunnel container
+      // mounts, after checking it against the digest GitHub publishes. This
+      // needs no Docker access: the connector container restarts itself when
+      // the version file changes.
+      if (req.method === 'POST' && pathname === '/api/connector') {
+        const body = JSON.parse(await readBody(req)) as { version?: unknown };
+        try {
+          const state = await installConnector(body.version);
+          auditLog('connector_update', ip, state.managed ?? '');
+          sendJson(res, 200, state);
+        } catch (err) {
+          if (!(err instanceof ConnectorError)) throw err;
+          sendJson(res, err.status, { error: err.message });
+        }
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname === '/api/connector') {
+        try {
+          const state = await resetConnector();
+          auditLog('connector_reset', ip, '');
+          sendJson(res, 200, state);
+        } catch (err) {
+          if (!(err instanceof ConnectorError)) throw err;
+          sendJson(res, err.status, { error: err.message });
+        }
         return;
       }
 

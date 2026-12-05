@@ -191,6 +191,12 @@
   button.secondary:hover { background: #37415a; }
   button.link { background: none; color: var(--muted); padding: 6px 10px; font-weight: 500; }
   button.link:hover { color: var(--text); background: none; }
+  /* Range picker for the connection graph: small segmented buttons that do not
+     compete with the section heading beside them. */
+  .range { display: inline-flex; gap: 3px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+  .range button { background: none; color: var(--muted); padding: 4px 9px; font-size: 12px; font-weight: 550; border-radius: 6px; }
+  .range button:hover { background: rgba(91, 124, 250, 0.1); color: var(--text); }
+  .range button[aria-pressed="true"] { background: rgba(91, 124, 250, 0.18); color: var(--text); }
   /* The accent fill hides the browser's default ring, so draw one. */
   :is(button, input, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   .toast { font-size: 13px; padding: 8px 12px; border-radius: 8px; }
@@ -263,14 +269,18 @@
     <div id="dashboard-view">
       <div class="banner">
         Administrator panel - internal access only. Do not expose this port publicly (do not add it to the
-        Cloudflare tunnel or a public reverse proxy). Settings apply immediately, except the tunnel
-        token, which takes effect after a <code>docker compose restart cloudflared</code>.
+        Cloudflare tunnel or a public reverse proxy). Settings apply immediately, including the tunnel
+        token, which the bundled cloudflared container applies within a few seconds.
       </div>
       <p class="lead" id="stats-status" role="status"></p>
       <div class="stats" id="stats"></div>
       <section>
-        <h2>Connections Over Time <span class="chip" id="history-current"></span></h2>
-        <canvas id="history" role="img" aria-label="Connections over the last 10 minutes"></canvas>
+        <div class="section-head">
+          <h2>Connections Over Time <span class="chip" id="history-current"></span></h2>
+          <span class="spacer"></span>
+          <div class="range" id="history-range" role="group" aria-label="History Range"></div>
+        </div>
+        <canvas id="history" role="img" aria-label="Connections Over Time"></canvas>
       </section>
     </div>
     <div id="bans-view" class="hidden">
@@ -315,6 +325,21 @@
       <p class="lead">A setting saves when you leave its field or change a switch.</p>
       <div id="settings"></div>
       <button class="secondary hidden" id="settings-retry" type="button">Retry unsaved settings</button>
+      <section>
+        <div class="section-head">
+          <h2>Cloudflare Connector</h2>
+          <span class="chip" id="connector-version"></span>
+          <span class="spacer"></span>
+          <button class="secondary" type="button" id="connector-check">Check for Updates</button>
+        </div>
+        <p class="lead" id="connector-summary">Loading…</p>
+        <div class="actions">
+          <button type="button" id="connector-update" hidden>Update</button>
+          <button class="secondary" type="button" id="connector-reset" hidden>Use Image Default</button>
+          <span class="toast" id="connector-toast" role="status"></span>
+        </div>
+        <p class="help">The connector is the cloudflared process inside the tunnel container. Updating it restarts the tunnel for a few seconds. Downloads are checked against the SHA-256 digest Cloudflare publishes on GitHub, and the connector picks the new version up on its own, so the panel never needs Docker access.</p>
+      </section>
       <section>
         <h2>Administrator Account</h2>
         <p class="lead">Change the username and password for this panel. The change applies immediately and the old password stops working.</p>
@@ -399,8 +424,13 @@ function leavePanel(message) {
   $('stats').replaceChildren();
   $('history-current').textContent = '';
   $('history').width = $('history').width; // clear the previous session's drawing
+  connectorState = null;
+  $('connector-version').textContent = '';
+  $('connector-summary').textContent = '';
+  $('connector-update').hidden = true;
+  $('connector-reset').hidden = true;
   $('version').textContent = '';
-  for (const id of ['toast', 'bans-toast', 'acct-toast']) $(id).textContent = '';
+  for (const id of ['toast', 'bans-toast', 'acct-toast', 'connector-toast']) $(id).textContent = '';
   showLogin(message);
 }
 
@@ -582,8 +612,46 @@ function renderStats(s) {
 }
 
 // ------------------------------------------------- connection history sparkline
-const HISTORY_WINDOW_MS = 10 * 60 * 1000;
+// The windows the graph can show. Samples are kept for the longest one, so
+// switching to a shorter window only changes what is drawn, never the data.
+const HISTORY_RANGES = [
+  { minutes: 10, label: '10m' },
+  { minutes: 30, label: '30m' },
+  { minutes: 60, label: '1h' },
+];
+const HISTORY_MAX_MS = HISTORY_RANGES[HISTORY_RANGES.length - 1].minutes * 60 * 1000;
+const HISTORY_MAX_SAMPLES = 12000;
+let historyRangeMs = HISTORY_RANGES[0].minutes * 60 * 1000;
 const HISTORY = [];
+
+function historyRangeLabel(ms) {
+  const minutes = Math.round(ms / 60000);
+  return minutes >= 60 ? minutes / 60 + 'h' : minutes + 'm';
+}
+
+function buildHistoryRange() {
+  const group = $('history-range');
+  group.replaceChildren(...HISTORY_RANGES.map((range) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.minutes = String(range.minutes);
+    button.textContent = range.label;
+    button.setAttribute('aria-pressed', String(range.minutes * 60000 === historyRangeMs));
+    button.addEventListener('click', () => selectHistoryRange(range.minutes * 60000));
+    return button;
+  }));
+}
+
+function selectHistoryRange(ms) {
+  if (ms === historyRangeMs) return;
+  historyRangeMs = ms;
+  for (const button of $('history-range').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(Number(button.dataset.minutes) * 60000 === ms));
+  }
+  drawHistory();
+}
+
+buildHistoryRange();
 
 function pushSample(connections, t) {
   t = t || Date.now();
@@ -592,8 +660,8 @@ function pushSample(connections, t) {
   // ticker firing together); never drop an actual change.
   if (last && last.connections === connections && t - last.t < 300) return;
   HISTORY.push({ t, connections });
-  while (HISTORY.length && t - HISTORY[0].t > HISTORY_WINDOW_MS) HISTORY.shift();
-  if (HISTORY.length > 720) HISTORY.splice(0, HISTORY.length - 720);
+  while (HISTORY.length && t - HISTORY[0].t > HISTORY_MAX_MS) HISTORY.shift();
+  if (HISTORY.length > HISTORY_MAX_SAMPLES) HISTORY.splice(0, HISTORY.length - HISTORY_MAX_SAMPLES);
   // A hidden canvas has no width: drawing then falls back to a nominal size and
   // costs a frame every second while another tab is open. Switching back to the
   // dashboard redraws at the real width.
@@ -608,6 +676,30 @@ function niceCeil(n) {
   const pow = Math.pow(10, Math.floor(Math.log10(n)));
   const m = n / pow;
   return (m <= 2 ? 2 : m <= 5 ? 5 : 10) * pow;
+}
+
+// A long window holds more samples than the canvas has pixels. Reduce them to
+// one point per column, keeping the peak in each column so a short spike does
+// not disappear as the window widens.
+function historyPoints(t0, windowMs, columns) {
+  const start = HISTORY.findIndex((s) => s.t >= t0);
+  const visible = start === -1 ? [] : HISTORY.slice(start);
+  if (visible.length <= columns * 2) return visible;
+  const span = windowMs / columns;
+  const points = [];
+  let bucket = -1;
+  for (const s of visible) {
+    const b = Math.min(columns - 1, Math.max(0, Math.floor((s.t - t0) / span)));
+    if (b !== bucket) {
+      bucket = b;
+      points.push({ t: s.t, connections: s.connections });
+    } else {
+      const point = points[points.length - 1];
+      point.t = s.t;
+      if (s.connections > point.connections) point.connections = s.connections;
+    }
+  }
+  return points;
 }
 
 function drawHistory() {
@@ -626,12 +718,15 @@ function drawHistory() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssWidth, cssHeight);
 
+  const windowMs = historyRangeMs;
   const chip = $('history-current');
-  const last = HISTORY.length ? HISTORY[HISTORY.length - 1].connections : 0;
-  chip.textContent = HISTORY.length ? last + ' active' : 'Waiting for data';
+  const lastSample = HISTORY.length ? HISTORY[HISTORY.length - 1] : null;
+  const last = lastSample ? lastSample.connections : 0;
+  chip.textContent = HISTORY.length ? last + ' Active' : 'Waiting for Data';
   // The chart is a picture: give assistive technology the value in words.
+  const rangeWords = windowMs >= 3600000 ? 'the last hour' : `the last ${Math.round(windowMs / 60000)} minutes`;
   canvas.setAttribute('aria-label', HISTORY.length
-    ? `Connection history for the last ${HISTORY_WINDOW_MS / 60000} minutes. Latest sample ${last}.`
+    ? `Connection history for ${rangeWords}. Latest sample ${last}.`
     : 'Connection history. Waiting for data.');
 
   const padL = 8, padR = 8, padT = 10, padB = 20;
@@ -645,14 +740,15 @@ function drawHistory() {
     ctx.fillStyle = '#8790a5';
     ctx.font = '12px ' + FONT;
     ctx.textAlign = 'center';
-    ctx.fillText('Waiting for data…', cssWidth / 2, cssHeight / 2 - 4);
+    ctx.fillText('Waiting for Data…', cssWidth / 2, cssHeight / 2 - 4);
     return;
   }
 
   const now = HISTORY[HISTORY.length - 1].t;
-  const t0 = now - HISTORY_WINDOW_MS;
-  const yMax = niceCeil(Math.max(1, ...HISTORY.map((s) => s.connections)));
-  const x = (t) => padL + ((t - t0) / HISTORY_WINDOW_MS) * w;
+  const t0 = now - windowMs;
+  const points = historyPoints(t0, windowMs, Math.max(1, Math.round(w)));
+  const yMax = niceCeil(Math.max(1, last, ...points.map((s) => s.connections)));
+  const x = (t) => padL + ((t - t0) / windowMs) * w;
   const y = (v) => padT + h * (1 - v / yMax);
 
   // horizontal grid lines
@@ -672,7 +768,7 @@ function drawHistory() {
   grad.addColorStop(1, 'rgba(91,124,250,0)');
   ctx.beginPath();
   ctx.moveTo(x(t0), padT + h);
-  for (const s of HISTORY) ctx.lineTo(x(s.t), y(s.connections));
+  for (const s of points) ctx.lineTo(x(s.t), y(s.connections));
   ctx.lineTo(x(now), padT + h);
   ctx.closePath();
   ctx.fillStyle = grad;
@@ -680,8 +776,8 @@ function drawHistory() {
 
   // the line itself
   ctx.beginPath();
-  for (let i = 0; i < HISTORY.length; i++) {
-    const s = HISTORY[i];
+  for (let i = 0; i < points.length; i++) {
+    const s = points[i];
     if (i === 0) ctx.moveTo(x(s.t), y(s.connections));
     else ctx.lineTo(x(s.t), y(s.connections));
   }
@@ -692,7 +788,7 @@ function drawHistory() {
 
   // current point
   ctx.beginPath();
-  ctx.arc(x(last.t), y(last.connections), 2.6, 0, Math.PI * 2);
+  ctx.arc(x(lastSample.t), y(last), 2.6, 0, Math.PI * 2);
   ctx.fillStyle = '#7bd88f';
   ctx.fill();
 
@@ -700,9 +796,9 @@ function drawHistory() {
   ctx.fillStyle = '#8790a5';
   ctx.font = '11px ' + FONT;
   ctx.textAlign = 'left';
-  ctx.fillText(Math.round(HISTORY_WINDOW_MS / 60000) + 'm window', padL, cssHeight - 6);
+  ctx.fillText(historyRangeLabel(windowMs) + ' Window', padL, cssHeight - 6);
   ctx.textAlign = 'right';
-  ctx.fillText('now', padL + w, cssHeight - 6);
+  ctx.fillText('Now', padL + w, cssHeight - 6);
 }
 
 window.addEventListener('resize', drawHistory);
@@ -883,6 +979,102 @@ async function loadSettings() {
   // exist: opening Bans first used to render the URL without its token.
   renderBanlistUrl();
 }
+
+// ---------------------------------------------------- cloudflared connector
+let connectorState = null;
+
+function renderConnector() {
+  const state = connectorState;
+  const chip = $('connector-version');
+  const summary = $('connector-summary');
+  const update = $('connector-update');
+  const reset = $('connector-reset');
+  update.disabled = false;
+  reset.disabled = false;
+  if (!state) {
+    chip.textContent = '';
+    summary.textContent = '';
+    update.hidden = true;
+    reset.hidden = true;
+    return;
+  }
+  const parts = [];
+  if (state.running) parts.push('Running ' + state.running + '.');
+  else if (state.managed) parts.push('Installed ' + state.managed + '; waiting for the connector to restart.');
+  else parts.push('No connector version reported yet.');
+  if (state.latest) parts.push('Latest release ' + state.latest + '.');
+  if (state.error) parts.push(state.error);
+  summary.textContent = parts.join(' ');
+  chip.textContent = state.latest ? (state.updateAvailable ? 'Update Available' : 'Up to Date') : '';
+  update.hidden = !(state.latest && state.updateAvailable);
+  if (state.latest) update.textContent = 'Update to ' + state.latest;
+  reset.hidden = !state.managed;
+}
+
+async function loadConnector(refresh = false) {
+  const check = $('connector-check');
+  check.disabled = true;
+  try {
+    connectorState = await api('/api/connector' + (refresh ? '?refresh=1' : ''));
+    renderConnector();
+  } catch (error) {
+    if (error instanceof AuthError) return;
+    connectorState = null;
+    renderConnector();
+    $('connector-summary').textContent = 'Could not read the connector status. ' + error.message;
+  } finally {
+    check.disabled = false;
+  }
+}
+
+// The connector restarts itself after an install, so re-read the state once it
+// has had time to come back.
+function refreshConnectorSoon() {
+  setTimeout(() => {
+    if (!$('settings-view').classList.contains('hidden')) loadConnector();
+  }, 6000);
+}
+
+$('connector-check').addEventListener('click', () => loadConnector(true));
+
+$('connector-update').addEventListener('click', async () => {
+  const version = connectorState && connectorState.latest;
+  if (!version) return;
+  const update = $('connector-update');
+  const reset = $('connector-reset');
+  const check = $('connector-check');
+  update.disabled = reset.disabled = check.disabled = true;
+  update.textContent = 'Updating…';
+  $('connector-summary').textContent = 'Downloading cloudflared ' + version + ' from GitHub…';
+  try {
+    connectorState = await api('/api/connector', jsonRequest('POST', { version }));
+    renderConnector();
+    toastInto($('connector-toast'), 'Installed ' + version + '. The connector is restarting.', true);
+    refreshConnectorSoon();
+  } catch (error) {
+    if (error instanceof AuthError) return;
+    update.disabled = reset.disabled = check.disabled = false;
+    update.textContent = 'Update to ' + version;
+    $('connector-summary').textContent = 'Update failed. ' + error.message;
+  }
+});
+
+$('connector-reset').addEventListener('click', async () => {
+  const update = $('connector-update');
+  const reset = $('connector-reset');
+  const check = $('connector-check');
+  reset.disabled = update.disabled = check.disabled = true;
+  try {
+    connectorState = await api('/api/connector', { method: 'DELETE' });
+    renderConnector();
+    toastInto($('connector-toast'), 'Using the connector bundled with the image. The connector is restarting.', true);
+    refreshConnectorSoon();
+  } catch (error) {
+    if (error instanceof AuthError) return;
+    reset.disabled = update.disabled = check.disabled = false;
+    $('connector-summary').textContent = 'Reset failed. ' + error.message;
+  }
+});
 
 // ------------------------------------------------------------------- bans
 function fmtRemaining(ms) {
@@ -1156,6 +1348,7 @@ async function openSettings() {
   const retry = $('settings-retry');
   retry.classList.add('hidden');
   $('settings').textContent = 'Loading settings…';
+  loadConnector();
   try {
     await loadSettings();
     retry.textContent = 'Retry unsaved settings';

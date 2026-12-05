@@ -50,6 +50,7 @@ in the [administrator panel](#admin-panel).
 | `ADMIN_PORT` | `8080` | Administrator panel HTTP port (internal/LAN access only) |
 | `ADMIN_HOST` | `0.0.0.0` | Address the administrator panel binds to |
 | `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the administrator panel writes the Cloudflare tunnel token for the cloudflared container |
+| `CONNECTOR_DIR` | `<db dir>/connector` (`/connector` in Compose) | Volume shared with the cloudflared container: the panel installs connector releases here and reads the version it reports |
 
 The administrator account and saved runtime overrides are stored in the relay
 database. `PORT`, `DB_PATH`, `ADMIN_PORT`, `ADMIN_HOST` and
@@ -171,8 +172,16 @@ What you can do:
 - **Edit limits** (connections, per-IP caps, rate limits, event/query caps,
   ping interval) - changes apply immediately, no restart.
 - **Manage the Cloudflare tunnel token** - saving it writes `tunnel.env`
-  next to the database so the cloudflared container picks it up on its next
-  start (`docker compose restart cloudflared`).
+  next to the database; the bundled cloudflared container notices the change
+  and restarts the connector within a few seconds.
+- **Update the cloudflared connector** - the panel shows the version the
+  connector is running and the latest Cloudflare release, downloads a newer
+  one after checking the SHA-256 digest GitHub publishes, and the tunnel
+  container restarts on it within a few seconds. If the image's bundled
+  connector is newer than an installed release, the bundled one keeps running,
+  so an image bump never silently downgrades cloudflared; `Use Image Default`
+  removes an installed release and returns to the bundled binary. No Docker
+  access is involved.
 - **Watch live stats** - active/peak connections, per-IP connection counts,
   events stored, database size, uptime, tunnel status, updated instantly
   via Server-Sent Events (no polling).
@@ -491,11 +500,11 @@ Cloudflare proxies WebSockets on all plans, so `wss://` works out of the box.
 
    - **Preferred:** save it in the [administrator panel](#admin-panel)
      (Settings → Cloudflare Tunnel). The relay writes it to `tunnel.env` in
-     the data volume, then apply it with:
-
-     ```bash
-     docker compose restart cloudflared
-     ```
+     the data volume, and the bundled `cloudflared` container re-reads that
+     file and restarts the connector within a few seconds - no command
+     needed. Restarting the container yourself still works, and is required
+     if you run cloudflared outside this Compose file. Changing the token
+     briefly drops the tunnel's connections while the connector reconnects.
 
    - Or put it in `.env` as a first-boot fallback (see `.env.example`):
 
@@ -511,6 +520,16 @@ Cloudflare proxies WebSockets on all plans, so `wss://` works out of the box.
 
 Notes:
 
+- The connector can be updated from the panel (**Settings → Cloudflare
+  Connector**). The release is downloaded into the `connector-data` volume
+  only after its SHA-256 digest matches the one Cloudflare publishes on GitHub;
+  the tunnel container then restarts on it, so no `docker compose` command and
+  no Docker access are needed. Updating drops tunnel connections for a few
+  seconds. Rebuilding the cloudflared image remains the way to change the
+  pinned fallback binary, and `Use Image Default` returns to it.
+- The panel needs outbound HTTPS to `api.github.com` and `github.com` when you
+  check for or install a release; without it the rest of the panel works and
+  the connector keeps its current version.
 - Cloudflare closes WebSocket connections that are idle for roughly 100
   seconds. The relay now sends ping frames every `WS_PING_INTERVAL_MS`
   (default 30s) to keep connections alive through the tunnel.

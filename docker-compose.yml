@@ -11,11 +11,15 @@ services:
       - "${ADMIN_BIND_ADDRESS:+${ADMIN_BIND_ADDRESS:-}:}${ADMIN_PORT:-8080}:8080"
     volumes:
       - relay-data:/data
+      # Shared with cloudflared only: the panel installs a connector release
+      # here and reads the version the connector reports running.
+      - connector-data:/connector
     environment:
       - PORT=7777
       - DB_PATH=/data/relay.db
       - ADMIN_PORT=8080
       - ADMIN_HOST=0.0.0.0
+      - CONNECTOR_DIR=/connector
     healthcheck:
       # /api/health also verifies the database answers a query.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
@@ -35,6 +39,9 @@ services:
   # Enable with:  docker compose --profile tunnel up -d
   # The tunnel token comes from tunnel.env (written by the relay's admin panel
   # into the shared data volume) or, before that, from TUNNEL_TOKEN in .env.
+  # A connector release installed from the panel lives in connector-data and is
+  # preferred over the binary baked into the image; the container restarts on
+  # its own when the panel changes either file.
   # The public hostname is configured in the Cloudflare Zero Trust dashboard
   # with service type HTTP -> http://relay:7777 (cloudflared reaches the relay
   # by service name over Docker's internal network).
@@ -46,7 +53,9 @@ services:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
     volumes:
       - relay-data:/data:ro
+      - connector-data:/connector
     restart: unless-stopped
 
 volumes:
   relay-data:
+  connector-data:
