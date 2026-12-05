@@ -14,11 +14,22 @@
 # fallback, before a token has been saved in the panel. A token line in the file
 # always wins, including an empty one, because the panel writes that when the
 # token is cleared.
+#
+# The connector also reports into the shared volume, because the relay cannot
+# see this container's process table: tunnel-status says which version is
+# running, when it was last seen, and what cloudflared last logged as an error.
+# cloudflared's own readiness endpoint (compose passes --metrics) is what proves
+# the tunnel is connected, so a saved token alone never counts as healthy.
 
 ENV_FILE=${TUNNEL_ENV_PATH:-/data/tunnel.env}
 CLOUDFLARED_BIN=${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}
 CONNECTOR_DIR=${CONNECTOR_DIR:-/connector}
 POLL_SECONDS=${TUNNEL_POLL_SECONDS:-2}
+STATUS_FILE=$CONNECTOR_DIR/tunnel-status
+STATUS_TMP=$CONNECTOR_DIR/tunnel-status.tmp
+LAST_ERROR_FILE=$CONNECTOR_DIR/last-error
+LOG_FIFO=${TMPDIR:-/tmp}/cloudflared-entrypoint.$$
+started_at=0
 
 child=
 token=
@@ -113,8 +124,60 @@ report_version() {
   printf '%s\n' "$1" > "$CONNECTOR_DIR/running" 2>/dev/null || true
 }
 
+# Copy cloudflared's stderr to the container log while remembering the last
+# error line for the panel. A FIFO keeps cloudflared an ordinary child instead
+# of the far end of a pipeline, so the supervisor still sees its exit status;
+# this loop runs in the background and exits when the child closes the FIFO.
+tail_log() {
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    case "$line" in
+      *ERR*|*error*|*Error*|*failed*)
+        printf '%s\t%s\n' "$(date +%s)" "$line" > "$LAST_ERROR_FILE.tmp" 2>/dev/null &&
+          mv "$LAST_ERROR_FILE.tmp" "$LAST_ERROR_FILE" 2>/dev/null
+        ;;
+    esac
+  done < "$LOG_FIFO"
+}
+
+# Written every poll and replaced atomically, so the relay never reads a
+# half-written report. error_at is 0 when the connector has not logged one.
+write_status() {
+  [ -n "$child" ] || return 0
+  [ -d "$CONNECTOR_DIR" ] || return 0
+  now=$(date +%s)
+  err_at=0
+  err=
+  if [ -f "$LAST_ERROR_FILE" ]; then
+    IFS="$(printf '\t')" read -r err_at err < "$LAST_ERROR_FILE" 2>/dev/null || true
+  fi
+  {
+    printf 'version=%s\n' "$RUNNING_VERSION"
+    printf 'pid=%s\n' "$child"
+    printf 'started=%s\n' "$started_at"
+    printf 'updated=%s\n' "$now"
+    printf 'error_at=%s\n' "${err_at:-0}"
+    printf 'error=%s\n' "${err:-}"
+  } > "$STATUS_TMP" 2>/dev/null && mv "$STATUS_TMP" "$STATUS_FILE" 2>/dev/null
+}
+
 start() {
-  TUNNEL_TOKEN=$token "$RUN_BIN" --no-autoupdate "$@" &
+  started_at=$(date +%s)
+  if [ -d "$CONNECTOR_DIR" ]; then
+    rm -f "$LOG_FIFO" 2>/dev/null
+    if mkfifo "$LOG_FIFO" 2>/dev/null; then
+      tail_log &
+    else
+      LOG_FIFO=
+    fi
+  else
+    LOG_FIFO=
+  fi
+  if [ -n "$LOG_FIFO" ]; then
+    TUNNEL_TOKEN=$token "$RUN_BIN" --no-autoupdate "$@" 2>"$LOG_FIFO" &
+  else
+    TUNNEL_TOKEN=$token "$RUN_BIN" --no-autoupdate "$@" &
+  fi
   child=$!
 }
 
@@ -127,6 +190,7 @@ stop() {
 
 shutdown() {
   stop
+  rm -f "$LOG_FIFO" "$STATUS_FILE" 2>/dev/null
   exit 0
 }
 
@@ -138,6 +202,7 @@ RUNNING_BIN=$RUN_BIN
 RUNNING_VERSION=$RUN_VERSION
 start "$@"
 report_version "$RUNNING_VERSION"
+write_status
 
 while [ -n "$child" ]; do
   sleep "$POLL_SECONDS"
@@ -151,9 +216,11 @@ while [ -n "$child" ]; do
     stop
     start "$@"
     report_version "$RUNNING_VERSION"
+    write_status
     continue
   fi
   report_version "$RUNNING_VERSION"
+  write_status
   # The connector exited on its own (bad token, no token, network failure):
   # keep the previous behaviour and let the container restart policy handle it.
   if ! kill -0 "$child" 2>/dev/null; then

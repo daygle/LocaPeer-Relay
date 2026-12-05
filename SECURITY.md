@@ -106,9 +106,11 @@ authentication, authorization, or encryption at the relay level:
 - **Set event retention.** By default events are stored forever. Use the
   `RETENTION_DAYS` setting in the administrator panel to automatically prune
   events older than N days, preventing unbounded database growth.
-- **Review the audit log.** The administrator panel logs settings changes,
-  login attempts (success and failure), and administrator account creation to
-  an audit table in the database. Access via `GET /api/audit` (authenticated).
+- **Review the audit log.** The administrator panel logs login attempts
+  (success and failure), bans, settings changes, administrator account changes
+  and connector updates to an audit table in the database. Open **Audit** in
+  the panel, or `GET /api/audit` (authenticated), to page through them. Only
+  the most recent 1,000 entries are kept.
 - **Prometheus metrics are unauthenticated.** The `/metrics` endpoint is
   meant for internal monitoring only. Keep port `ADMIN_PORT` off the public
   internet to prevent metrics leakage.

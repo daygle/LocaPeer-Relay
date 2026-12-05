@@ -95,6 +95,7 @@ forwarded address.
 | `METRICS_TOKEN` | Empty | When configured, requires a bearer token for metrics. Use Prometheus `authorization.credentials_file` to keep the token out of scrape config. |
 | `LOG_LEVEL` | `info` | Use `error` to suppress routine console messages. |
 | `LOG_REDACT_CLIENT_IPS` | `0` | Redacts client IPs in the relay's console log. Admin bans and audit records continue to show addresses. |
+| `TUNNEL_METRICS_URL` | `http://cloudflared:20241` | Where the panel reads the connector's `/ready` endpoint. Compose points it at the tunnel service on the internal network; the port is never published on the host. |
 
 ### Private relay
 
@@ -192,6 +193,9 @@ What you can do:
 - **Rotate the administrator credentials** - change the panel username and
   password under Settings → Administrator Account; the old password stops
   working at once, and any live stats stream opened with it is closed.
+- **Review the audit log** - logins (success and failure), bans, settings
+  changes, credential changes and connector updates, newest first, 50 per
+  page. Only the most recent 1,000 entries are kept.
 
 First run: the first time you open the panel it asks you to create the
 administrator username and password. The credentials are stored
@@ -211,6 +215,12 @@ Open **Logs** for the most recent 100 warnings and errors from the relay
 process. The panel retains short summaries in memory and clears them on
 restart. For full diagnostics or Cloudflare Tunnel logs, use
 `docker compose --profile tunnel logs relay cloudflared`.
+
+Open **Audit** for the events the authenticated `GET /api/audit` endpoint
+returns: logins, bans, settings changes, credential changes and connector
+updates, newest first, 50 per page. The table is capped at 1,000 entries;
+older entries are pruned as new ones are written, so it cannot grow without
+bound.
 
 Security notes:
 
@@ -277,6 +287,14 @@ to disable the endpoint. It returns the following gauges and counters.
 - `relay_req_retained_bytes` - bytes of stored events held in
   fetched-but-unsent REQ pages, summed across every relay process; bounded per
   connection and split between its paused subscriptions
+- `relay_tunnel_configured` - 1 when a tunnel token is saved
+- `relay_tunnel_connected` - 1 only while the connector's readiness endpoint
+  reports the tunnel connected; a saved token is not enough
+- `relay_tunnel_info{version}` - the cloudflared version the connector reports
+  running
+- `relay_tunnel_last_error_timestamp_seconds` - when the connector last logged
+  an error, or 0; the error text is shown in the dashboard rather than as a
+  metric label
 - `relay_db_size_bytes` - database file size
 - `relay_db_free_pages` - free pages in the database file that maintenance can
   return to the filesystem
@@ -527,6 +545,12 @@ Notes:
   no Docker access are needed. Updating drops tunnel connections for a few
   seconds. Rebuilding the cloudflared image remains the way to change the
   pinned fallback binary, and `Use Image Default` returns to it.
+- The dashboard reports the tunnel's real state: **Connected** only while
+  cloudflared's `/ready` endpoint answers, the version the connector reports
+  running, and the last error it logged. A saved token alone never shows as
+  connected. The check reads the connector's local metrics listener
+  (`--metrics 0.0.0.0:20241`, set by compose and never published); a connector
+  started without it shows as disconnected, with that as the reason.
 - The panel needs outbound HTTPS to `api.github.com` and `github.com` when you
   check for or install a release; without it the rest of the panel works and
   the connector keeps its current version.

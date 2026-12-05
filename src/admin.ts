@@ -3,11 +3,12 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
-import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, listActiveBans, countActiveBans, unbanIp } from './db';
+import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, countAuditLog, AUDIT_RETENTION_ROWS, listActiveBans, countActiveBans, unbanIp } from './db';
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { getRecentIssues, log, error } from './log';
 import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector } from './connector';
+import { getTunnelStatus, startTunnelMonitor } from './tunnel';
 
 // The admin panel is meant to be reachable only from your internal network:
 // publish this port on the host (compose does this) and do NOT route it
@@ -211,29 +212,6 @@ function getVersion(): string {
   return VERSION;
 }
 
-function getTunnelStatus(): { configured: boolean; healthy: boolean } {
-  // Check if a tunnel token has been saved (either via env or admin panel).
-  const tunnelToken = settings.getString('TUNNEL_TOKEN');
-  if (!tunnelToken) {
-    // Check if tunnel.env exists in the data volume.
-    try {
-      const tunnelEnvPath = settings.tunnelEnvPath;
-      if (fs.existsSync(tunnelEnvPath)) {
-        const content = fs.readFileSync(tunnelEnvPath, 'utf8');
-        // The panel rewrites the file with an empty value when the token is
-        // cleared, so only a non-empty assignment counts as configured.
-        if (/^TUNNEL_TOKEN=.+$/m.test(content)) {
-          return { configured: true, healthy: true };
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return { configured: false, healthy: false };
-  }
-  return { configured: true, healthy: true };
-}
-
 // Settings whose values must never be written to the audit log or echoed back
 // through it (tunnel token, ban-list token).
 const SECRET_SETTING_KEYS = new Set(SETTING_DEFS.filter((def) => def.secret).map((def) => def.key));
@@ -338,6 +316,10 @@ export function startAdminServer(): http.Server {
   // Prepare the volume shared with the connector before the panel can offer an
   // update or read the version the connector reports.
   ensureConnectorDir();
+  // Watch the connector's status report and readiness endpoint, so the panel
+  // and /metrics show whether the tunnel is connected rather than whether a
+  // token has been saved.
+  startTunnelMonitor();
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url ?? '/').split('?')[0];
     try {
@@ -391,6 +373,7 @@ export function startAdminServer(): http.Server {
           return;
         }
         const stats = getStats();
+        const tunnel = getTunnelStatus();
         const lines = [
           '# HELP relay_connections Current active WebSocket connections.',
           '# TYPE relay_connections gauge',
@@ -431,6 +414,26 @@ export function startAdminServer(): http.Server {
           '# HELP relay_req_retained_bytes Bytes of stored events held in fetched-but-unsent REQ pages; bounded per connection and split between its paused subscriptions.',
           '# TYPE relay_req_retained_bytes gauge',
           `relay_req_retained_bytes ${stats.reqRetainedBytes}`,
+          '',
+          '# HELP relay_tunnel_configured Whether a tunnel token is configured for this relay.',
+          '# TYPE relay_tunnel_configured gauge',
+          `relay_tunnel_configured ${tunnel.configured ? 1 : 0}`,
+          '',
+          '# HELP relay_tunnel_connected Whether the connector reports the tunnel connected through its readiness endpoint.',
+          '# TYPE relay_tunnel_connected gauge',
+          `relay_tunnel_connected ${tunnel.connected ? 1 : 0}`,
+          '',
+          ...(tunnel.version
+            ? [
+                '# HELP relay_tunnel_info Version of the cloudflared binary the connector reports running.',
+                '# TYPE relay_tunnel_info gauge',
+                `relay_tunnel_info{version="${tunnel.version}"} 1`,
+                '',
+              ]
+            : []),
+          '# HELP relay_tunnel_last_error_timestamp_seconds When the connector last logged an error, 0 if none. The text is shown in the panel.',
+          '# TYPE relay_tunnel_last_error_timestamp_seconds gauge',
+          `relay_tunnel_last_error_timestamp_seconds ${tunnel.lastErrorAt ? Math.floor(tunnel.lastErrorAt / 1000) : 0}`,
           '',
           '# HELP relay_uptime_seconds Relay uptime in seconds.',
           '# TYPE relay_uptime_seconds gauge',
@@ -577,8 +580,14 @@ export function startAdminServer(): http.Server {
       }
 
       if (req.method === 'GET' && pathname === '/api/audit') {
-        const limit = parseInt(new URL(req.url || '/', 'http://localhost').searchParams.get('limit') || '100', 10);
-        sendJson(res, 200, { entries: getAuditLog(limit) });
+        const params = new URL(req.url || '/', 'http://localhost').searchParams;
+        const limit = parseInt(params.get('limit') || '100', 10);
+        const offset = parseInt(params.get('offset') || '0', 10);
+        sendJson(res, 200, {
+          entries: getAuditLog(limit, offset),
+          total: countAuditLog(),
+          retention: AUDIT_RETENTION_ROWS,
+        });
         return;
       }
 

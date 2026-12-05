@@ -243,6 +243,7 @@
   ol.steps b { color: var(--text); font-weight: 550; }
   .dot-ok { color: var(--accent-2); }
   .dot-off { color: var(--muted); }
+  .dot-err { color: var(--danger); }
   .hidden { display: none; }
   footer { color: var(--muted); font-size: 12px; margin-top: 26px; }
 </style>
@@ -264,6 +265,7 @@
       <button class="tab active" type="button" data-view="dashboard" aria-current="page">Dashboard</button>
       <button class="tab" type="button" data-view="bans">Bans</button>
       <button class="tab" type="button" data-view="logs">Logs</button>
+      <button class="tab" type="button" data-view="audit">Audit</button>
       <button class="tab" type="button" data-view="settings">Settings</button>
     </nav>
     <div id="dashboard-view">
@@ -274,6 +276,7 @@
       </div>
       <p class="lead" id="stats-status" role="status"></p>
       <div class="stats" id="stats"></div>
+      <p class="lead hidden" id="tunnel-error" role="status"></p>
       <section>
         <div class="section-head">
           <h2>Connections Over Time <span class="chip" id="history-current"></span></h2>
@@ -314,6 +317,23 @@
         <p class="lead">Recent warnings and errors from this relay process. Logs clear on restart.</p>
         <p id="logs-status" role="status"></p>
         <div class="table-scroll" id="logs-list" role="region" aria-label="Relay logs" tabindex="0"></div>
+      </section>
+    </div>
+    <div id="audit-view" class="hidden">
+      <section>
+        <div class="section-head">
+          <h2>Audit Log <span class="chip" id="audit-count">0</span></h2>
+          <span class="spacer"></span>
+          <button class="secondary" type="button" id="audit-refresh">Refresh</button>
+        </div>
+        <p class="lead">Logins, bans, settings changes and connector updates, newest first. Only the most recent <span id="audit-retention">1,000</span> entries are kept.</p>
+        <p id="audit-status" role="status"></p>
+        <div class="table-scroll" id="audit-list" role="region" aria-label="Audit log" tabindex="0"><p class="empty">Loading…</p></div>
+        <div class="actions">
+          <button class="secondary" type="button" id="audit-newer">Newer</button>
+          <span class="lead" id="audit-page"></span>
+          <button class="secondary" type="button" id="audit-older">Older</button>
+        </div>
       </section>
     </div>
     <div id="settings-view" class="hidden">
@@ -589,12 +609,19 @@ function renderStats(s) {
   statsLive = true;
   statsStartedAt = s.startedAt || null;
   $('version').textContent = 'v' + s.version;
-  let tunnelHtml;
-  if (s.tunnel && s.tunnel.configured) {
-    tunnelHtml = '<span class="dot-ok">&#9679;</span> Configured';
-  } else {
-    tunnelHtml = '<span class="dot-off">&#9679;</span> Not set';
-  }
+  // A saved token is not a connected tunnel: the state comes from the
+  // connector's status report and cloudflared's readiness endpoint.
+  const tunnel = s.tunnel || { connected: false, state: 'not_configured' };
+  const labels = {
+    not_configured: ['dot-off', 'Not set'],
+    starting: ['dot-off', 'Checking\u2026'],
+    connected: ['dot-ok', 'Connected'],
+    disconnected: ['dot-err', 'Disconnected'],
+    unreachable: ['dot-err', 'Not running'],
+  };
+  const [dot, label] = labels[tunnel.state] || ['dot-off', 'Unknown'];
+  const tunnelHtml = '<span class="' + dot + '">&#9679;</span> ' + label;
+  const connectorHtml = tunnel.version ? esc(tunnel.version) : '\u2014';
   $('stats').innerHTML = [
     ['Active connections', s.connections],
     ['Peak connections', s.maxConnectionsSeen],
@@ -602,13 +629,31 @@ function renderStats(s) {
     ['Database size', fmtBytes(s.dbSizeBytes)],
     ['Uptime', fmtUptime(s.uptimeSeconds)],
     ['Tunnel', tunnelHtml, ' status'],
+    ['Connector', connectorHtml, ' status'],
     ['Banned IPs', s.bansActive ?? 0],
     ['Free pages', s.dbFreePages ?? 0],
     ['Space reclaimed', fmtBytes(s.dbReclaimedBytes ?? 0)],
   ].map(([k, v, cls], i) =>
     '<div class="card"><div class="k">' + k + '</div><div class="v' + (cls || '') + '"' + (i === 4 ? ' id="stat-uptime"' : '') + '>' + (cls ? v : esc(v)) + '</div></div>'
   ).join('');
+  const detail = $('tunnel-error');
+  const parts = [];
+  if (tunnel.state !== 'connected' && tunnel.reason) parts.push(tunnel.reason);
+  if (tunnel.lastError) {
+    parts.push('Last error' + (tunnel.lastErrorAt ? ' (' + ago(tunnel.lastErrorAt) + ')' : '') + ': ' + tunnel.lastError);
+  }
+  detail.textContent = parts.join(' \u2014 ');
+  detail.classList.toggle('hidden', parts.length === 0);
   pushSample(s.connections);
+}
+
+// Coarse elapsed time for a timestamp the connector reported (epoch ms).
+function ago(ms) {
+  const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (seconds < 60) return seconds + 's ago';
+  if (seconds < 3600) return Math.round(seconds / 60) + 'm ago';
+  if (seconds < 86400) return Math.round(seconds / 3600) + 'h ago';
+  return Math.round(seconds / 86400) + 'd ago';
 }
 
 // ------------------------------------------------- connection history sparkline
@@ -1327,6 +1372,82 @@ async function loadLogs() {
 
 $('logs-refresh').addEventListener('click', loadLogs);
 
+// ---------------------------------------------------------------- audit log
+const AUDIT_PAGE_SIZE = 50;
+const AUDIT_LABELS = {
+  admin_setup: 'Admin created',
+  login_success: 'Login',
+  login_failure: 'Failed login',
+  settings_change: 'Settings changed',
+  connector_update: 'Connector updated',
+  connector_reset: 'Connector reset',
+  admin_credentials_change: 'Credentials changed',
+  auto_ban: 'IP auto-banned',
+  unban: 'IP unbanned',
+};
+let auditOffset = 0;
+let auditTotal = 0;
+
+function auditLabel(action) {
+  return AUDIT_LABELS[action] || String(action).replace(/_/g, ' ');
+}
+
+async function loadAudit() {
+  const refresh = $('audit-refresh');
+  if (refresh.disabled) return;
+  refresh.disabled = true;
+  $('audit-status').textContent = 'Loading audit log…';
+  try {
+    let data = await api('/api/audit?limit=' + AUDIT_PAGE_SIZE + '&offset=' + auditOffset);
+    // Retention can shave the tail off while a page is open; step back to the
+    // last page that still has entries instead of showing an empty one.
+    if (!data.entries.length && data.total > 0 && auditOffset > 0) {
+      auditOffset = Math.max(0, Math.floor((data.total - 1) / AUDIT_PAGE_SIZE) * AUDIT_PAGE_SIZE);
+      data = await api('/api/audit?limit=' + AUDIT_PAGE_SIZE + '&offset=' + auditOffset);
+    }
+    auditTotal = data.total;
+    $('audit-count').textContent = auditTotal;
+    $('audit-retention').textContent = data.retention.toLocaleString();
+    $('audit-status').textContent = data.entries.length
+      ? ''
+      : auditTotal ? 'No entries on this page.' : 'No audit entries yet.';
+    $('audit-page').textContent = auditTotal
+      ? 'Page ' + (Math.floor(auditOffset / AUDIT_PAGE_SIZE) + 1) + ' of ' +
+        Math.ceil(auditTotal / AUDIT_PAGE_SIZE)
+      : '';
+    $('audit-newer').disabled = auditOffset === 0;
+    $('audit-older').disabled = auditOffset + AUDIT_PAGE_SIZE >= auditTotal;
+    $('audit-list').innerHTML = data.entries.length ? `
+      <table class="bans-table">
+        <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">IP</th><th scope="col">Detail</th></tr></thead>
+        <tbody>${data.entries.map((entry) => `
+          <tr>
+            <td class="nowrap">${esc(new Date(entry.ts * 1000).toLocaleString())}</td>
+            <td class="nowrap">${esc(auditLabel(entry.action))}</td>
+            <td class="ip">${esc(entry.ip || '—')}</td>
+            <td>${esc(entry.detail || '')}</td>
+          </tr>`).join('')}</tbody>
+      </table>` : '';
+  } catch (error) {
+    if (error instanceof AuthError) return;
+    $('audit-status').textContent = 'Failed to load the audit log. ' + error.message;
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
+$('audit-refresh').addEventListener('click', loadAudit);
+$('audit-newer').addEventListener('click', () => {
+  auditOffset = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
+  loadAudit();
+});
+$('audit-older').addEventListener('click', () => {
+  if (auditOffset + AUDIT_PAGE_SIZE < auditTotal) {
+    auditOffset += AUDIT_PAGE_SIZE;
+    loadAudit();
+  }
+});
+
 function showView(name) {
   for (const tab of document.querySelectorAll('.tab')) {
     const active = tab.dataset.view === name;
@@ -1338,6 +1459,7 @@ function showView(name) {
   if (name === 'dashboard') drawHistory();
   if (name === 'bans') loadBans();
   if (name === 'logs') loadLogs();
+  if (name === 'audit') loadAudit();
 }
 
 for (const tab of document.querySelectorAll('.tab')) {

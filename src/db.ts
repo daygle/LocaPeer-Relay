@@ -1123,35 +1123,49 @@ export function pruneExpiredEventsBatch(now: number, limit: number): number {
 // Audit log
 // ---------------------------------------------------------------------------
 
+// The audit table is capped at 1,000 rows: it grows with every admin action and
+// the panel only pages through the recent past. Pruning on insert keeps the cap
+// exact; the cost is one small statement on a table that never exceeds the cap,
+// and inserts are rare (successful logins are throttled per address). The
+// startup prune trims tables an older build left oversized, because it capped
+// them only when it happened to write.
+export const AUDIT_RETENTION_ROWS = 1000;
+
+export interface AuditEntry {
+  ts: number;
+  action: string;
+  ip: string | null;
+  detail: string | null;
+}
+
 const insertAudit = db.prepare(
   'INSERT INTO audit_log (ts, action, ip, detail) VALUES (?, ?, ?, ?)'
 );
 const recentAudit = db.prepare(
-  'SELECT ts, action, ip, detail FROM audit_log ORDER BY id DESC LIMIT ?'
+  'SELECT ts, action, ip, detail FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?'
 );
-const pruneAudit = db.prepare('DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1000)');
+const countAudit = db.prepare('SELECT COUNT(*) AS n FROM audit_log');
+const pruneAudit = db.prepare(
+  'DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)'
+);
 
-// The prune is a scan of the whole table, so it runs once every few inserts
-// instead of on every row; the table can hold at most 1000 + PRUNE_EVERY - 1
-// entries. Every admin request writes here, so per-row pruning would cost a
-// statement (and a WAL page) per request.
-const AUDIT_PRUNE_EVERY = 32;
-let auditInsertsSincePrune = 0;
+pruneAudit.run(AUDIT_RETENTION_ROWS);
 
 export function auditLog(action: string, ip: string | null, detail: string | null): void {
   insertAudit.run(Math.floor(Date.now() / 1000), action, ip, detail);
-  auditInsertsSincePrune += 1;
-  if (auditInsertsSincePrune >= AUDIT_PRUNE_EVERY) {
-    auditInsertsSincePrune = 0;
-    pruneAudit.run();
-  }
+  pruneAudit.run(AUDIT_RETENTION_ROWS);
 }
 
-export function getAuditLog(limit: number = 100): Array<{ ts: number; action: string; ip: string | null; detail: string | null }> {
+export function getAuditLog(limit: number = 100, offset: number = 0): AuditEntry[] {
   // A missing or malformed ?limit (e.g. NaN) falls back to the default
   // instead of binding NaN, which SQLite treats as an unlimited LIMIT.
   const rows = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 100;
-  return recentAudit.all(rows) as Array<{ ts: number; action: string; ip: string | null; detail: string | null }>;
+  const skip = Number.isInteger(offset) && offset > 0 ? offset : 0;
+  return recentAudit.all(rows, skip) as AuditEntry[];
+}
+
+export function countAuditLog(): number {
+  return (countAudit.get() as { n: number }).n;
 }
 
 

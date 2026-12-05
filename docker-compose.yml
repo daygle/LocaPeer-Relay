@@ -20,6 +20,9 @@ services:
       - ADMIN_PORT=8080
       - ADMIN_HOST=0.0.0.0
       - CONNECTOR_DIR=/connector
+      # cloudflared's readiness endpoint, reachable only on the compose
+      # network. The panel uses it to tell a connected tunnel from a saved token.
+      - TUNNEL_METRICS_URL=${TUNNEL_METRICS_URL:-http://cloudflared:20241}
     healthcheck:
       # /api/health also verifies the database answers a query.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
@@ -48,7 +51,10 @@ services:
   cloudflared:
     build: ./cloudflared
     profiles: ["tunnel"]
-    command: tunnel run
+    # Metrics are served on the compose network only; the port is never
+    # published. The panel probes /ready, which answers 200 only while the
+    # tunnel has an active connection to Cloudflare's edge.
+    command: tunnel --metrics 0.0.0.0:20241 run
     environment:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
     volumes:

@@ -21,6 +21,9 @@ function fakeBinary(file, label, version) {
       '#!/bin/sh',
       `if [ "$1" = "--version" ]; then echo "cloudflared version ${version} (fake)"; exit 0; fi`,
       `echo "start bin=${label} token=\${TUNNEL_TOKEN:-<unset>}" >> "$LOG"`,
+      // cloudflared logs connection failures to stderr; the entrypoint tees
+      // them to the container log and keeps the last one for the panel.
+      `echo "2026-01-01T00:00:00Z ERR failed to connect to edge: dial tcp 198.41.200.1:7844: i/o timeout" >&2`,
       `trap 'echo "stop bin=${label}" >> "$LOG"; exit 0' TERM INT`,
       'while :; do sleep 0.2; done',
       '',
@@ -136,5 +139,30 @@ test('connector entrypoint: removing the installed release falls back to the bun
   fs.rmSync(box.versionFile);
   assert.equal(await waitFor(() => run.starts('baked') === 1), true, run.output());
   assert.equal(await waitFor(() => run.running() === '2026.12.0'), true, 'reports the bundled version');
+  assert.equal(await stop(run), 0, 'SIGTERM exits cleanly');
+});
+
+test('connector entrypoint: reports the running version and its last error to the panel', async (t) => {
+  const box = sandbox(t);
+  fakeBinary(box.baked, 'baked', '2026.12.0');
+  const run = startEntrypoint(t, box);
+  const statusFile = path.join(box.connectorDir, 'tunnel-status');
+
+  let text = '';
+  assert.equal(
+    await waitFor(() => {
+      text = fs.existsSync(statusFile) ? fs.readFileSync(statusFile, 'utf8') : '';
+      return (
+        /^version=2026\.12\.0$/m.test(text) && /^error=.*failed to connect to edge/m.test(text)
+      );
+    }),
+    true,
+    text || run.output()
+  );
+  assert.match(text, /^pid=\d+$/m, 'reports the connector process');
+  assert.match(text, /^updated=\d+$/m, 'reports when the status was written');
+  assert.match(text, /^error_at=[1-9]\d*$/m, 'reports when the error happened');
+  // Tailing stderr must not swallow it from the container log.
+  assert.match(run.output(), /failed to connect to edge/, 'the log line still reaches the log');
   assert.equal(await stop(run), 0, 'SIGTERM exits cleanly');
 });
