@@ -3,7 +3,7 @@ import http, { IncomingMessage } from 'http';
 import { Duplex } from 'stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomBytes, randomUUID } from 'crypto';
-import { saveEvent, iterateEventPages, StoredEvent, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
+import { saveEvent, SaveResult, iterateEventPages, StoredEvent, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
 import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf, isHex64 } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
@@ -49,6 +49,15 @@ const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
 // budget is in bytes rather than rows because a row of a LocaPeer DM can be
 // 512 KB, which would make a row budget of 50 hold ~25 MB per connection.
 const REQ_RETAINED_BYTES_PER_CONNECTION = 2 * 1024 * 1024;
+
+// Serialized size of the filters one connection may keep registered across all
+// of its subscriptions. Filters stay in memory for a subscription's lifetime,
+// so without a bound 20 subscriptions of ~1 MB filters each would let a single
+// address hold hundreds of MB. LocaPeer's own subscriptions take a few KB.
+const SUB_FILTER_BYTES_PER_CONNECTION = 256 * 1024;
+
+// Distinct #tag keys one filter may use. Real clients use one or two.
+const MAX_TAG_FILTER_KEYS = 16;
 
 // Connection leases: a row per accepted connection with an expiry, renewed
 // periodically. Expired rows (crashed processes) are purged on the next
@@ -280,6 +289,8 @@ interface Client {
   // REQ_RETAINED_BYTES_PER_CONNECTION).
   streams: number;
   retainedBytes: number;
+  // Serialized size of the filters held in subs (see SUB_FILTER_BYTES_PER_CONNECTION).
+  filterBytes: number;
   ip: string;
   tokens: number;
   lastRefill: number;
@@ -441,35 +452,58 @@ function isInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v);
 }
 
-function validateFilter(f: unknown): f is Filter {
-  if (typeof f !== 'object' || f === null || Array.isArray(f)) return false;
-  const o = f as Record<string, unknown>;
+// ids and authors are lowercase hex: full 64-char values or NIP-01 prefixes.
+// Anything else can never match a stored event.
+const HEX_PREFIX = /^[0-9a-f]{1,64}$/;
+
+function isHexPrefixArray(v: unknown, max: number): v is string[] {
+  return Array.isArray(v) && v.length <= max && v.every((x) => typeof x === 'string' && HEX_PREFIX.test(x));
+}
+
+// Validate a REQ filter and return a copy holding only the fields the relay
+// uses, or null when it is malformed. A subscription's filters live as long as
+// the subscription and are matched against every live event, so the raw object
+// is not kept: unknown fields (ignored, per NIP-01) would otherwise be retained
+// at full size, and a filter with tens of thousands of keys costs far more
+// memory than its JSON. Tag keys are capped for the same reason.
+function parseFilter(f: unknown): Filter | null {
+  if (typeof f !== 'object' || f === null || Array.isArray(f)) return null;
   const maxArray = settings.getInt('MAX_FILTER_ARRAY');
-  for (const [key, value] of Object.entries(o)) {
+  const out: Filter = {};
+  let tagKeys = 0;
+  for (const [key, value] of Object.entries(f as Record<string, unknown>)) {
     if (key === 'ids' || key === 'authors') {
-      if (!isStringArray(value, maxArray)) return false;
+      if (!isHexPrefixArray(value, maxArray)) return null;
+      out[key] = value;
     } else if (key === 'kinds') {
-      if (!Array.isArray(value) || value.length > maxArray || !value.every(v => isInt(v))) return false;
+      if (!Array.isArray(value) || value.length > maxArray || !value.every(v => isInt(v))) return null;
+      out.kinds = value as number[];
     } else if (key === 'since' || key === 'until') {
-      if (!isInt(value)) return false;
+      if (!isInt(value)) return null;
+      out[key] = value;
     } else if (key === 'limit') {
-      if (!isInt(value) || value < 0) return false;
+      if (!isInt(value) || value < 0) return null;
+      out.limit = value;
     } else if (key === 'locapeer_page') {
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
       const before = (value as Record<string, unknown>).before;
-      if (before !== undefined) {
-        if (typeof before !== 'object' || before === null || Array.isArray(before)) return false;
+      if (before === undefined) {
+        out.locapeer_page = {};
+      } else {
+        if (typeof before !== 'object' || before === null || Array.isArray(before)) return null;
         const { created_at, id } = before as Record<string, unknown>;
         if (!isInt(created_at) || !Number.isSafeInteger(created_at) || created_at < 0 ||
-            !isHex64(id)) return false;
+            !isHex64(id)) return null;
+        out.locapeer_page = { before: { created_at, id } };
       }
     } else if (isTagFilterKey(key)) {
       // NIP-01 tag filters
-      if (!isStringArray(value, maxArray)) return false;
+      if (++tagKeys > MAX_TAG_FILTER_KEYS || !isStringArray(value, maxArray)) return null;
+      out[key] = value;
     }
     // Unknown fields are allowed and ignored, per NIP-01.
   }
-  return true;
+  return out;
 }
 
 function broadcastEvent(event: NostrEvent): void {
@@ -498,6 +532,14 @@ function acquireAuthorWrite(event: NostrEvent): boolean {
     settings.getInt('AUTHOR_EVENT_LIMIT'),
     settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS')
   );
+}
+
+// A database failure (a lock held past the busy timeout, a full disk) is not
+// the publisher's fault. NIP-01 requires an OK for every EVENT, and "error:"
+// tells the client the event was not stored so it keeps it queued and retries.
+function refuseOnStorageError(client: Client, id: string, err: unknown): void {
+  error(`[!] ${clientAddressForLog(client.ip)} could not store event:`, err);
+  send(client.ws, ['OK', id, false, 'error: the relay could not store the event, try again later']);
 }
 
 function handleEvent(client: Client, data: unknown[]): void {
@@ -566,7 +608,14 @@ function handleEvent(client: Client, data: unknown[]): void {
   const ephemeral = event.kind >= 20000 && event.kind < 30000;
 
   if (ephemeral) {
-    if (!acquireAuthorWrite(event)) {
+    let allowed: boolean;
+    try {
+      allowed = acquireAuthorWrite(event);
+    } catch (err) {
+      refuseOnStorageError(client, event.id, err);
+      return;
+    }
+    if (!allowed) {
       send(client.ws, ['OK', event.id, false, 'rate-limited: too many events from this author']);
       return;
     }
@@ -575,7 +624,13 @@ function handleEvent(client: Client, data: unknown[]): void {
     return;
   }
 
-  const saved = saveEvent(event, () => acquireAuthorWrite(event));
+  let saved: SaveResult;
+  try {
+    saved = saveEvent(event, () => acquireAuthorWrite(event));
+  } catch (err) {
+    refuseOnStorageError(client, event.id, err);
+    return;
+  }
   if (saved === 'deleted' || saved === 'rate-limited') {
     send(client.ws, ['OK', event.id, false, saved === 'deleted'
       ? 'blocked: event was deleted by its author'
@@ -724,15 +779,16 @@ async function streamStoredEvents(
 
 function handleReq(client: Client, data: unknown[]): void {
   const subId = data[1];
-  if (typeof subId !== 'string' || subId.length > 64) {
-    send(client.ws, ['NOTICE', 'invalid: subscription id must be a string <= 64 chars']);
+  if (typeof subId !== 'string' || subId.length === 0 || subId.length > 64) {
+    send(client.ws, ['NOTICE', 'invalid: subscription id must be a string of 1-64 chars']);
     penalize(client, 'malformed messages', STRIKE.malformedMessage);
     return;
   }
 
   const maxSubs = settings.getInt('MAX_SUBS');
   if (client.subs.size >= maxSubs && !client.subs.has(subId)) {
-    send(client.ws, ['NOTICE', `error: max ${maxSubs} subscriptions per connection`]);
+    // CLOSED, not NOTICE: the client must learn this REQ will never see EOSE.
+    send(client.ws, ['CLOSED', subId, `error: max ${maxSubs} subscriptions per connection`]);
     return;
   }
 
@@ -746,18 +802,28 @@ function handleReq(client: Client, data: unknown[]): void {
 
   const filters: Filter[] = [];
   for (const raw of rawFilters) {
-    if (!validateFilter(raw) || (raw.locapeer_page && (
-      rawFilters.length !== 1 || raw.since === undefined || raw['#p']?.length !== 1 ||
-      !isHex64(raw['#p'][0])
+    const filter = parseFilter(raw);
+    if (!filter || (filter.locapeer_page && (
+      rawFilters.length !== 1 || filter.since === undefined || filter['#p']?.length !== 1 ||
+      !isHex64(filter['#p'][0])
     ))) {
       send(client.ws, ['NOTICE', 'invalid: malformed filter']);
       penalize(client, 'malformed messages', STRIKE.malformedMessage);
       return;
     }
-    filters.push(raw);
+    filters.push(filter);
   }
 
-  const sub: Subscription = { id: subId, filters };
+  // A REQ reusing an id replaces that subscription, so its filters stop counting.
+  const bytes = Buffer.byteLength(JSON.stringify(filters));
+  const replaced = client.subs.get(subId)?.bytes ?? 0;
+  if (client.filterBytes - replaced + bytes > SUB_FILTER_BYTES_PER_CONNECTION) {
+    send(client.ws, ['CLOSED', subId, 'error: subscription filters on this connection are too large']);
+    return;
+  }
+
+  const sub: Subscription = { id: subId, filters, bytes };
+  client.filterBytes += bytes - replaced;
   client.subs.set(subId, sub);
 
   // Streamed, not awaited: events are read and written a page at a time as the
@@ -769,9 +835,11 @@ function handleReq(client: Client, data: unknown[]): void {
 
 function handleClose(client: Client, data: unknown[]): void {
   const subId = data[1];
-  if (typeof subId === 'string') {
-    client.subs.delete(subId);
-  }
+  if (typeof subId !== 'string') return;
+  const sub = client.subs.get(subId);
+  if (!sub) return;
+  client.subs.delete(subId);
+  client.filterBytes -= sub.bytes;
 }
 
 // A 64-char hex event id from an EVENT payload, if it has one.
@@ -892,6 +960,7 @@ function handleMessage(client: Client, raw: string): void {
 function cleanupClient(client: Client, token: string): void {
   clients.delete(client);
   client.subs.clear();
+  client.filterBytes = 0;
   clientLeases.delete(client);
   try {
     releaseConnectionLease(token);
@@ -1142,6 +1211,7 @@ export function createRelay(port: number): http.Server {
       ip,
       streams: 0,
       retainedBytes: 0,
+      filterBytes: 0,
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
       violations: 0,

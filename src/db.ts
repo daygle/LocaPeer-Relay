@@ -403,9 +403,12 @@ export const MAX_QUERY_LIMIT = 1000;
 export const HISTORY_PAGE_LIMIT = 24;
 
 // NIP-01 allows ids and authors to be full 64-char hex values or prefixes.
-// Full-length values use an exact IN lookup (index-friendly); shorter values
-// match by prefix. Multiple candidates are OR'd together to match the
-// in-memory matcher in relay.ts.
+// Full-length values use an exact IN lookup. A prefix becomes an index range
+// (`col >= p AND col < p || 'g'`, valid because every hex digit sorts below
+// 'g') rather than substr(), which no index can serve: a prefix matching
+// nothing would otherwise scan the whole table inside one synchronous REQ.
+// The relay only accepts lowercase hex here. Multiple candidates are OR'd
+// together to match the in-memory matcher in relay.ts.
 function buildPrefixCondition(column: string, values: string[] | undefined): { sql: string; params: (string | number)[] } | null {
   if (!values?.length) return null;
   const conds: string[] = [];
@@ -416,8 +419,8 @@ function buildPrefixCondition(column: string, values: string[] | undefined): { s
     params.push(...exact);
   }
   for (const prefix of values.filter((v) => v.length !== 64)) {
-    conds.push(`substr(${column}, 1, ${prefix.length}) = ?`);
-    params.push(prefix);
+    conds.push(`(${column} >= ? AND ${column} < ?)`);
+    params.push(prefix, `${prefix}g`);
   }
   return { sql: `(${conds.join(' OR ')})`, params };
 }

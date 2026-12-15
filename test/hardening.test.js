@@ -225,3 +225,119 @@ test('a wrong admin username takes as long to refuse as a wrong password', async
     `wrong username refused in ${wrongUsername.toFixed(1)} ms, wrong password in ${wrongPassword.toFixed(1)} ms`
   );
 });
+
+// ---------------------------------------------------------------------------
+// Second audit pass
+// ---------------------------------------------------------------------------
+
+test('subscription filters are bounded per connection and unknown fields are not counted', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  const closedFor = (id) => client.messages.find((m) => m[0] === 'CLOSED' && m[1] === id);
+  const eoseFor = (id) => client.messages.some((m) => m[0] === 'EOSE' && m[1] === id);
+
+  // Unknown fields are ignored and dropped, so a large one costs nothing.
+  client.ws.send(JSON.stringify(['REQ', 'junk', { kinds: [1], padding: 'x'.repeat(400_000) }]));
+  assert.ok(await waitFor(() => eoseFor('junk')), 'unknown fields must not count against the budget');
+
+  // ~180 KB of tag values fits once; a second subscription would pass 256 KiB.
+  const heavy = { '#t': Array.from({ length: 90 }, (_, i) => `${i}`.padEnd(2000, 'v')) };
+  client.ws.send(JSON.stringify(['REQ', 'a', heavy]));
+  assert.ok(await waitFor(() => eoseFor('a')));
+  client.ws.send(JSON.stringify(['REQ', 'b', heavy]));
+  assert.ok(await waitFor(() => closedFor('b')), 'expected the over-budget REQ to be CLOSED');
+  assert.match(closedFor('b')[2], /^error: .*too large/);
+
+  // Replacing a subscription reuses its share, and CLOSE releases it.
+  client.ws.send(JSON.stringify(['REQ', 'a', heavy]));
+  await wait(200);
+  assert.equal(client.messages.filter((m) => m[0] === 'CLOSED' && m[1] === 'a').length, 0);
+  client.ws.send(JSON.stringify(['CLOSE', 'a']));
+  client.ws.send(JSON.stringify(['REQ', 'c', heavy]));
+  assert.ok(await waitFor(() => eoseFor('c')), 'expected CLOSE to free the budget');
+  assert.equal(client.ws.readyState, client.ws.OPEN, 'over-budget REQs are not punished');
+  client.ws.close();
+});
+
+test('filters with too many tag keys or non-hex ids/authors are malformed', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  const tooManyTags = {};
+  for (let i = 0; i < 17; i++) tooManyTags['#' + String.fromCharCode(97 + i)] = ['x'];
+  for (const filter of [tooManyTags, { authors: ['XYZ'] }, { ids: [''] }, { authors: ['a'.repeat(65)] }]) {
+    const before = client.messages.length;
+    client.ws.send(JSON.stringify(['REQ', 'bad', filter]));
+    assert.ok(
+      await waitFor(() => client.messages.slice(before).some((m) => m[0] === 'NOTICE' && m[1] === 'invalid: malformed filter')),
+      JSON.stringify(filter).slice(0, 80)
+    );
+  }
+  // Sixteen tag keys and a lowercase hex prefix are fine.
+  const sixteen = {};
+  for (let i = 0; i < 16; i++) sixteen['#' + String.fromCharCode(97 + i)] = ['x'];
+  client.ws.send(JSON.stringify(['REQ', 'ok', { ...sixteen, authors: ['ab12'] }]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'ok')));
+  client.ws.close();
+});
+
+test('an author prefix matches by index range, including the hex boundaries', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  const events = [makeEvent({ content: 'one' }), makeEvent({ content: 'two' })];
+  for (const event of events) client.ws.send(JSON.stringify(['EVENT', event]));
+  await waitFor(() => client.messages.filter((m) => m[0] === 'OK').length === 2);
+
+  for (const event of events) {
+    for (const len of [1, 7, 63]) {
+      const id = `p${len}-${event.id.slice(0, 6)}`;
+      client.ws.send(JSON.stringify(['REQ', id, { authors: [event.pubkey.slice(0, len)], ids: [event.id] }]));
+      assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === id)));
+      assert.ok(client.messages.some((m) => m[0] === 'EVENT' && m[1] === id && m[2].id === event.id), `prefix length ${len}`);
+    }
+  }
+  client.ws.close();
+});
+
+test('the subscription cap answers CLOSED and empty subscription ids are refused', async (t) => {
+  const relay = await startRelay({ MAX_SUBS: '1' });
+  t.after(() => relay.kill());
+  const client = await connect();
+  client.ws.send(JSON.stringify(['REQ', 'first', { kinds: [1] }]));
+  client.ws.send(JSON.stringify(['REQ', 'second', { kinds: [1] }]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'second')));
+  client.ws.send(JSON.stringify(['REQ', '', { kinds: [1] }]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'NOTICE' && m[1].startsWith('invalid: subscription id'))));
+  client.ws.close();
+});
+
+test('an EVENT the database cannot store is answered with OK false "error:"', async (t) => {
+  const relay = await startRelay({}, { keepDbFiles: true });
+  t.after(async () => {
+    await relay.kill();
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(relay.dbPath + suffix, { force: true });
+  });
+  const client = await connect();
+
+  // Hold the write lock past the relay's 5 s busy timeout.
+  const Database = require('better-sqlite3');
+  const blocker = new Database(relay.dbPath);
+  blocker.exec('BEGIN IMMEDIATE');
+  const event = makeEvent({ content: 'while locked' });
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  const answered = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id), 9000);
+  blocker.exec('ROLLBACK');
+  blocker.close();
+
+  assert.ok(answered, 'expected an OK for the event');
+  const ok = client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  assert.equal(ok[2], false);
+  assert.match(ok[3], /^error:/);
+
+  // Once the lock is gone the same event is stored normally.
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true)));
+  client.ws.close();
+});

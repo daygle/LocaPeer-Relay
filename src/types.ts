@@ -29,4 +29,6 @@ export interface HistoryCursor {
 export interface Subscription {
   id: string;
   filters: Filter[];
+  // Serialized size of `filters`, counted against the connection's budget.
+  bytes: number;
 }
