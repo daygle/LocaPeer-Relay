@@ -818,6 +818,10 @@ function handleReq(client: Client, data: unknown[]): void {
   const bytes = Buffer.byteLength(JSON.stringify(filters));
   const replaced = client.subs.get(subId)?.bytes ?? 0;
   if (client.filterBytes - replaced + bytes > SUB_FILTER_BYTES_PER_CONNECTION) {
+    // CLOSED ends the subscription (NIP-01), so a refused replacement must not
+    // leave the previous one under this id still delivering events and holding
+    // its share of the budget.
+    handleClose(client, ['CLOSE', subId]);
     send(client.ws, ['CLOSED', subId, 'error: subscription filters on this connection are too large']);
     return;
   }
