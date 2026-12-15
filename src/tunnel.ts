@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { DB_PATH } from './db';
+import { CONNECTOR_DIR, VERSION_PATTERN, readRunningVersion } from './connector';
 import { settings } from './settings';
 
 // A saved token only means "someone wants a tunnel". Whether the connector is
@@ -8,10 +8,7 @@ import { settings } from './settings';
 // and they are the ones an operator needs answered. The connector container
 // reports its own liveness, version and last error into the shared volume, and
 // cloudflared's metrics listener answers the connection question through /ready.
-const CONNECTOR_DIR =
-  process.env.CONNECTOR_DIR || path.join(path.dirname(DB_PATH), 'connector');
 const STATUS_FILE = path.join(CONNECTOR_DIR, 'tunnel-status');
-const RUNNING_FILE = path.join(CONNECTOR_DIR, 'running');
 // Compose starts cloudflared with `--metrics 0.0.0.0:20241` on the internal
 // network and never publishes the port on the host.
 const METRICS_URL = (
@@ -24,7 +21,6 @@ const POLL_MS = readInt(process.env.TUNNEL_HEALTH_INTERVAL_MS, 5000, 200, 60_000
 const STATUS_MAX_AGE_MS = readInt(process.env.TUNNEL_STATUS_MAX_AGE_MS, 15_000, 1000, 600_000);
 const PROBE_TIMEOUT_MS = 1500;
 const MAX_TEXT = 300;
-const VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d{1,2}$/;
 
 export type TunnelState =
   | 'not_configured'
@@ -161,17 +157,6 @@ function readConnectorReport(now: number): ConnectorReport | null {
     lastError: cleanText(fields.get('error')),
     lastErrorAt: Number.isFinite(errorAt) && errorAt > 0 ? errorAt * 1000 : null,
   };
-}
-
-// The connector also records the version it last started, which stays useful
-// when the status file is stale (for example during a restart).
-function readRunningVersion(): string | null {
-  try {
-    const value = fs.readFileSync(RUNNING_FILE, 'utf8').split('\n')[0]?.trim() ?? '';
-    return VERSION_PATTERN.test(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 type Readiness =

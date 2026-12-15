@@ -8,7 +8,7 @@ import { log, error } from './log';
 
 // Releases are GitHub tags such as 2026.12.0; anything else is refused before
 // it can reach a URL or a file name.
-const VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d{1,2}$/;
+export const VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d{1,2}$/;
 const GITHUB_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const MAX_BYTES = 200 * 1024 * 1024;
@@ -18,7 +18,7 @@ const LATEST_ERROR_CACHE_MS = 60_000;
 // Shared with the cloudflared container (Compose mounts the same volume at
 // /connector in both). Bare-metal installs fall back to a folder next to the
 // database, where nothing consumes it.
-const CONNECTOR_DIR =
+export const CONNECTOR_DIR =
   process.env.CONNECTOR_DIR || path.join(path.dirname(DB_PATH), 'connector');
 const RELEASES_API = (
   process.env.CONNECTOR_RELEASES_API ??
@@ -86,6 +86,12 @@ function readVersion(file: string): string | null {
   }
 }
 
+// The version the connector last reported starting. It stays useful while the
+// status report is stale (for example during a restart).
+export function readRunningVersion(): string | null {
+  return readVersion(RUNNING_FILE);
+}
+
 // The connector runs as the cloudflared image's nonroot uid (65532) and writes
 // its running version here, so the directory has to be writable by it.
 export function ensureConnectorDir(): void {
@@ -150,7 +156,7 @@ async function checkLatest(force: boolean): Promise<LatestCheck> {
 export async function getConnectorState(refresh = false): Promise<ConnectorState> {
   const check = await checkLatest(refresh);
   const managed = readVersion(VERSION_FILE);
-  const running = readVersion(RUNNING_FILE);
+  const running = readRunningVersion();
   const current = running ?? managed;
   return {
     running,

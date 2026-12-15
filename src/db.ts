@@ -782,21 +782,23 @@ export interface LeaseRequest {
 // Enforces both the global cap and the per-IP concurrent cap in one atomic
 // step; per-IP counts come from live (unexpired) leases, so a crashed
 // process's connections stop counting once their leases expire.
+const acquireConnectionLeaseTx = db.transaction((req: LeaseRequest): LeaseAcquireResult => {
+  const now = Date.now();
+  connLeasePurge.run(now);
+  const total = (connLeaseCount.get(now) as { n: number }).n;
+  if (total >= req.maxConnections) return 'max-connections';
+  const byIp = (connLeaseCountByIp.get(req.ip, now) as { n: number }).n;
+  if (byIp >= req.maxConnectionsPerIp) return 'max-per-ip';
+  connLeaseInsert.run(req.token, req.pid, req.ip, now + req.ttlMs);
+  // The peak is shared, so every process reports the same fleet-wide number
+  // rather than only its own connections.
+  const peak = getSharedMaxConnections();
+  if (total + 1 > peak) metaSet.run(CONNECTION_PEAK_KEY, String(total + 1));
+  return 'ok';
+});
+
 export function acquireConnectionLease(req: LeaseRequest): LeaseAcquireResult {
-  return db.transaction(() => {
-    const now = Date.now();
-    connLeasePurge.run(now);
-    const total = (connLeaseCount.get(now) as { n: number }).n;
-    if (total >= req.maxConnections) return 'max-connections';
-    const byIp = (connLeaseCountByIp.get(req.ip, now) as { n: number }).n;
-    if (byIp >= req.maxConnectionsPerIp) return 'max-per-ip';
-    connLeaseInsert.run(req.token, req.pid, req.ip, now + req.ttlMs);
-    // The peak is shared, so every process reports the same fleet-wide number
-    // rather than only its own connections.
-    const peak = getSharedMaxConnections();
-    if (total + 1 > peak) metaSet.run(CONNECTION_PEAK_KEY, String(total + 1));
-    return 'ok';
-  })();
+  return acquireConnectionLeaseTx.immediate(req);
 }
 
 export function renewConnectionLease(token: string, ttlMs: number): void {
@@ -856,22 +858,25 @@ export function getSharedMaxConnections(): number {
 
 // Prepare this process's row and start a fresh peak if no other process is
 // publishing. Joining running peers keeps their peak instead of resetting it.
+const initProcessStatsTx = db.transaction((processId: string, now: number) => {
+  processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
+  const others = (processStatsCountOthers.get(processId, now - PROCESS_STATS_STALE_MS) as { n: number }).n;
+  if (others === 0) metaSet.run(CONNECTION_PEAK_KEY, '0');
+  processStatsUpsert.run(processId, process.pid, now, 0, 0);
+});
+
 export function initProcessStats(processId: string): void {
-  const now = Date.now();
-  db.transaction(() => {
-    processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
-    const others = (processStatsCountOthers.get(processId, now - PROCESS_STATS_STALE_MS) as { n: number }).n;
-    if (others === 0) metaSet.run(CONNECTION_PEAK_KEY, '0');
-    processStatsUpsert.run(processId, process.pid, now, 0, 0);
-  })();
+  initProcessStatsTx.immediate(processId, Date.now());
 }
 
+// Runs every second, so the transaction wrapper is built once, not per call.
+const recordProcessStatsTx = db.transaction((processId: string, sendBytes: number, reqBytes: number, now: number) => {
+  processStatsUpsert.run(processId, process.pid, now, sendBytes, reqBytes);
+  processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
+});
+
 export function recordProcessStats(processId: string, sendBytes: number, reqBytes: number): void {
-  const now = Date.now();
-  db.transaction(() => {
-    processStatsUpsert.run(processId, process.pid, now, sendBytes, reqBytes);
-    processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
-  })();
+  recordProcessStatsTx(processId, sendBytes, reqBytes, Date.now());
 }
 
 // Buffer totals published by the other relay processes sharing the database.
@@ -888,22 +893,29 @@ export function getOtherProcessStats(processId: string): { sendBytes: number; re
 // lives in the shared database, so all relay processes throttle the same
 // address together. A token is consumed per accepted attempt (attempts that
 // fail the concurrent/global caps still burn a token).
+//
+// The bucket is read and then written, so the transaction takes the write lock
+// up front (IMMEDIATE): a deferred one that has already read could not upgrade
+// to a writer after another process committed, and would fail with
+// SQLITE_BUSY_SNAPSHOT instead of waiting out the busy timeout.
+const tryAcquireIpRateTx = db.transaction((ip: string, rate: number, burst: number): boolean => {
+  const now = Date.now();
+  const row = ipStateGet.get(ip) as { tokens: number; last_refill: number } | undefined;
+  const tokens = row
+    ? Math.min(burst, row.tokens + ((now - row.last_refill) / 1000) * rate)
+    : burst;
+  if (tokens < 1) {
+    // Persist the refilled-but-still-empty bucket so a throttled IP stays
+    // throttled across processes.
+    ipStateUpsert.run(ip, tokens, now);
+    return false;
+  }
+  ipStateUpsert.run(ip, tokens - 1, now);
+  return true;
+});
+
 export function tryAcquireIpRate(ip: string, rate: number, burst: number): boolean {
-  return db.transaction(() => {
-    const now = Date.now();
-    const row = ipStateGet.get(ip) as { tokens: number; last_refill: number } | undefined;
-    const tokens = row
-      ? Math.min(burst, row.tokens + ((now - row.last_refill) / 1000) * rate)
-      : burst;
-    if (tokens < 1) {
-      // Persist the refilled-but-still-empty bucket so a throttled IP stays
-      // throttled across processes.
-      ipStateUpsert.run(ip, tokens, now);
-      return false;
-    }
-    ipStateUpsert.run(ip, tokens - 1, now);
-    return true;
-  })();
+  return tryAcquireIpRateTx.immediate(ip, rate, burst);
 }
 
 // Drop state for IPs that have been idle long enough that their bucket would
@@ -1168,7 +1180,6 @@ export function countAuditLog(): number {
   return (countAudit.get() as { n: number }).n;
 }
 
-
 // ---------------------------------------------------------------------------
 // IP bans
 //
@@ -1204,8 +1215,9 @@ const banDelete = db.prepare('DELETE FROM bans WHERE ip = ?');
 const banPrune = db.prepare('DELETE FROM bans WHERE expires_at <= ?');
 
 // Ban (or re-ban) an IP. Each ban within BAN_MEMORY_MS of the previous one
-// doubles the duration, capped at maxMs. Returns the stored row.
-export const banIp = db.transaction(
+// doubles the duration, capped at maxMs. Returns the stored row. Read-then-write,
+// so it runs IMMEDIATE for the same reason as tryAcquireIpRate.
+const banIpTx = db.transaction(
   (ip: string, reason: string, strikes: number, baseMs: number, maxMs: number): BanRow => {
     const now = Date.now();
     const prev = banGet.get(ip) as { ban_count: number; expires_at: number } | undefined;
@@ -1215,7 +1227,11 @@ export const banIp = db.transaction(
     banUpsert.run(ip, reason, strikes, banCount, now, expiresAt);
     return { ip, reason, strikes, banCount, bannedAt: now, expiresAt };
   }
-) as (ip: string, reason: string, strikes: number, baseMs: number, maxMs: number) => BanRow;
+);
+
+export function banIp(ip: string, reason: string, strikes: number, baseMs: number, maxMs: number): BanRow {
+  return banIpTx.immediate(ip, reason, strikes, baseMs, maxMs);
+}
 
 export function isIpBanned(ip: string): boolean {
   return banActive.get(ip, Date.now()) != null;
