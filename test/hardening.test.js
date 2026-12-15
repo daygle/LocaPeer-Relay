@@ -341,3 +341,33 @@ test('an EVENT the database cannot store is answered with OK false "error:"', as
   assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id && m[2] === true)));
   client.ws.close();
 });
+
+test('an over-budget replacement REQ closes the subscription it would have replaced', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const client = await connect();
+  const publisher = await connect();
+
+  // A small live subscription, then a heavy one taking most of the budget.
+  client.ws.send(JSON.stringify(['REQ', 'live', { kinds: [1] }]));
+  const heavy = { '#t': Array.from({ length: 90 }, (_, i) => `${i}`.padEnd(2000, 'v')) };
+  client.ws.send(JSON.stringify(['REQ', 'big', heavy]));
+  assert.ok(await waitFor(() => ['live', 'big'].every((id) => client.messages.some((m) => m[0] === 'EOSE' && m[1] === id))));
+
+  // Replacing "live" with another heavy filter is over budget and is refused...
+  client.ws.send(JSON.stringify(['REQ', 'live', { ...heavy, kinds: [1] }]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'live')));
+
+  // ...and the old "live" subscription is gone: no events arrive under it.
+  const event = makeEvent({ content: 'after close' });
+  publisher.ws.send(JSON.stringify(['EVENT', event]));
+  assert.ok(await waitFor(() => publisher.messages.some((m) => m[0] === 'OK' && m[1] === event.id)));
+  await wait(300);
+  assert.equal(client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'live').length, 0);
+
+  // Its share of the budget was released too.
+  client.ws.send(JSON.stringify(['REQ', 'again', { kinds: [1] }]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'again')));
+  client.ws.close();
+  publisher.ws.close();
+});
