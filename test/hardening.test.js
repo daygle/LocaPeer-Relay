@@ -193,3 +193,35 @@ test('shutdown finishes promptly while an admin live-stats stream is open', asyn
   assert.equal(code, 0);
   assert.ok(Date.now() - started < 3000, 'expected a prompt graceful exit');
 });
+
+test('a wrong admin username takes as long to refuse as a wrong password', async (t) => {
+  const port = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(port) });
+  t.after(() => relay.kill());
+  await setupAdmin(port);
+
+  const basic = (user, pass) => 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
+  async function timeLogin(authorization) {
+    const started = process.hrtime.bigint();
+    const { res } = await adminFetch(port, '/api/stats', { headers: { Authorization: authorization } });
+    assert.equal(res.status, 401);
+    return Number(process.hrtime.bigint() - started) / 1e6;
+  }
+
+  // Four failures in total stay under the five-failure lockout. The fastest of
+  // each pair is compared, so a scheduling hiccup cannot make either side slow.
+  const wrongPassword = Math.min(
+    await timeLogin(basic(ADMIN_USER, 'not-the-password-1')),
+    await timeLogin(basic(ADMIN_USER, 'not-the-password-2'))
+  );
+  const wrongUsername = Math.min(
+    await timeLogin(basic('not-the-admin', 'not-the-password-3')),
+    await timeLogin(basic('not-the-admin', 'not-the-password-4'))
+  );
+  // Before the fix a wrong username was refused before scrypt ran: ~1 ms
+  // against ~300 ms. Both now run the full derivation.
+  assert.ok(
+    wrongUsername > wrongPassword * 0.4,
+    `wrong username refused in ${wrongUsername.toFixed(1)} ms, wrong password in ${wrongPassword.toFixed(1)} ms`
+  );
+});

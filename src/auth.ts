@@ -312,10 +312,14 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
   const expected = Buffer.from(parsed.hash, 'hex');
   if (expected.length !== SCRYPT_KEYLEN) return 'denied';
 
-  // Compare the username in constant time as well.
+  // Compare the username in constant time, and decide only after the password
+  // has been derived: answering a wrong username before the ~0.3 s scrypt run
+  // would let response time reveal whether a username is correct. This costs
+  // no more than a wrong password already does; both go through the same hash
+  // queue and count toward the same per-address login lockout.
   const userA = crypto.createHash('sha256').update(username).digest();
   const userB = crypto.createHash('sha256').update(storedUser).digest();
-  if (!crypto.timingSafeEqual(userA, userB)) return 'denied';
+  const userMatches = crypto.timingSafeEqual(userA, userB);
 
   let given: Buffer;
   try {
@@ -326,7 +330,8 @@ export async function verifyAdmin(username: unknown, password: unknown): Promise
     // must not unlock the panel.
     return err instanceof HashQueueFullError ? 'busy' : 'denied';
   }
-  if (!crypto.timingSafeEqual(given, expected)) return 'denied';
+  const passwordMatches = crypto.timingSafeEqual(given, expected);
+  if (!userMatches || !passwordMatches) return 'denied';
   const stillCurrent = (): boolean =>
     getSettingValue(KEY_USERNAME) === storedUser && getSettingValue(KEY_HASH) === storedHash;
   if (!stillCurrent()) return 'denied';
