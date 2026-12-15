@@ -349,17 +349,25 @@ function handleAuth(client: Client, raw: unknown): void {
   const id = eventIdOf(raw);
   if (!id) {
     send(client.ws, ['NOTICE', 'invalid: missing auth event id']);
+    penalize(client, 'malformed messages', STRIKE.malformedMessage);
+    return;
+  }
+  // A forged or corrupted proof is an offence like any invalid event. A
+  // well-formed proof for a stale challenge or another URL is not: a client can
+  // innocently answer a challenge the relay has since replaced.
+  if (!validateEvent(raw) || !verifyEventId(raw) || !verifySignature(raw)) {
+    send(client.ws, ['OK', id, false, 'invalid: invalid authentication event']);
+    penalize(client, 'invalid events', STRIKE.invalidEvent);
     return;
   }
   const relayUrl = settings.getString('PRIVATE_RELAY_URL');
-  if (!client.challenge || !relayUrl || !validateEvent(raw) ||
+  if (!client.challenge || !relayUrl ||
       raw.kind !== AUTH_EVENT_KIND || raw.content !== '' ||
       Math.abs(Date.now() / 1000 - raw.created_at) > AUTH_CLOCK_SKEW_SECONDS ||
       raw.tags.filter((tag) => tag[0] === 'challenge').length !== 1 ||
       raw.tags.filter((tag) => tag[0] === 'relay').length !== 1 ||
       !raw.tags.some(([key, value]) => key === 'challenge' && value === client.challenge) ||
-      !raw.tags.some(([key, value]) => key === 'relay' && value !== undefined && parseRelayUrl(value) === relayUrl) ||
-      !verifyEventId(raw) || !verifySignature(raw)) {
+      !raw.tags.some(([key, value]) => key === 'relay' && value !== undefined && parseRelayUrl(value) === relayUrl)) {
     send(client.ws, ['OK', id, false, 'invalid: invalid authentication event']);
     return;
   }
@@ -839,7 +847,11 @@ function handleReq(client: Client, data: unknown[]): void {
 
 function handleClose(client: Client, data: unknown[]): void {
   const subId = data[1];
-  if (typeof subId !== 'string') return;
+  if (typeof subId !== 'string') {
+    send(client.ws, ['NOTICE', 'invalid: subscription id must be a string']);
+    penalize(client, 'malformed messages', STRIKE.malformedMessage);
+    return;
+  }
   const sub = client.subs.get(subId);
   if (!sub) return;
   client.subs.delete(subId);
@@ -1157,7 +1169,16 @@ export function createRelay(port: number): http.Server {
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const ip = getClientIp(req);
-    ws.on('error', (err) => error(`[!] ${clientAddressForLog(ip)} error:`, err.message));
+    ws.on('error', (err: Error & { code?: string }) => {
+      error(`[!] ${clientAddressForLog(ip)} error:`, err.message);
+      // ws reports a framing violation by the peer (a frame over maxPayload,
+      // invalid UTF-8, a bad opcode or close code, an unmasked frame) with a
+      // WS_ERR_* code and closes the socket. Socket errors (resets, timeouts)
+      // have no such code: they are network trouble, not misbehaviour.
+      if (typeof err.code === 'string' && err.code.startsWith('WS_ERR_')) {
+        if (strike(ip, 'protocol violations', STRIKE.protocolViolation)) dropIp(ip);
+      }
+    });
 
     // Fast local pre-filter before any DB work.
     if (clients.size >= settings.getInt('MAX_CONNECTIONS')) {

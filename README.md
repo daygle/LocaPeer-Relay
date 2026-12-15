@@ -108,7 +108,10 @@ Relay** or in `relay.env`:
 2. Set `PRIVATE_RELAY_PUBKEYS` to the allowed Nostr public keys as 64-character
    hexadecimal values. Keep private keys on the devices.
 3. Confirm all clients support NIP-42, then set `PRIVATE_RELAY_ENABLED=1`.
-   Existing LocaPeer builds without NIP-42 support cannot use private mode.
+   LocaPeer answers the relay's challenge automatically with the device's own
+   key. Tap the shortened key under your name in LocaPeer's Settings to copy
+   the full key for the allowlist. Older LocaPeer builds without NIP-42
+   support cannot use private mode.
 
 Allowlisted sessions can read matching history and publish valid events. This is
 relay-wide access control. It does not partition history by member, and it does
@@ -126,6 +129,12 @@ The relay bans IP addresses that keep misbehaving. Each offence adds strikes;
 | Malformed message (unparseable JSON, unknown verb, malformed REQ) | 1 |
 | New connection over the per-IP connect rate | 1 |
 | Connection closed for message flooding | 5 |
+| WebSocket framing violation (frame over 1 MB, invalid UTF-8, unmasked or malformed frame) | 2 |
+
+A forged NIP-42 proof (bad id or signature) counts as an invalid event; a
+well-formed proof for a stale challenge does not, since a client can answer a
+challenge the relay has just replaced. Network failures such as connection
+resets and timeouts never count.
 
 Hitting the per-IP connection cap does not count, since several phones on a
 shared address (e.g. mobile CGNAT) can hit it innocently. A legitimate
