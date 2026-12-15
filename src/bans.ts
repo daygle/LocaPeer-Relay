@@ -18,12 +18,16 @@ import { clientAddressForLog, log, error } from './log';
 // can happen to a real phone flushing a large offline queue, so only a
 // connection the relay had to close for flooding counts, and per-IP
 // connection-cap hits don't count at all (shared IPs, e.g. mobile CGNAT,
-// can hit the cap innocently).
+// can hit the cap innocently). A WebSocket framing error ends the connection
+// and costs the client a reconnect, like a flood close, but no WebSocket
+// library sends one by accident, so it counts double. Network failures (a
+// reset or timeout on a mobile link) are not offences and never count.
 export const STRIKE = {
   invalidEvent: 1,       // bad structure, id mismatch or signature failure
   malformedMessage: 1,   // unparseable JSON, unknown verb, malformed REQ
   connectRateLimited: 1, // over the per-IP new-connection rate
   floodClosed: 5,        // connection closed after repeated rate-limit violations
+  protocolViolation: 2,  // WebSocket framing error (oversized frame, bad UTF-8, unmasked frame...)
 } as const;
 
 // Longest a repeat offender's ban can grow to by doubling.
