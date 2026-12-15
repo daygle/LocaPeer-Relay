@@ -108,7 +108,10 @@ Relay** or in `relay.env`:
 2. Set `PRIVATE_RELAY_PUBKEYS` to the allowed Nostr public keys as 64-character
    hexadecimal values. Keep private keys on the devices.
 3. Confirm all clients support NIP-42, then set `PRIVATE_RELAY_ENABLED=1`.
-   Existing LocaPeer builds without NIP-42 support cannot use private mode.
+   LocaPeer answers the relay's challenge automatically with the device's own
+   key. Tap the shortened key under your name in LocaPeer's Settings to copy
+   the full key for the allowlist. Older LocaPeer builds without NIP-42
+   support cannot use private mode.
 
 Allowlisted sessions can read matching history and publish valid events. This is
 relay-wide access control. It does not partition history by member, and it does
