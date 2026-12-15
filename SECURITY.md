@@ -100,7 +100,12 @@ authentication, authorization, or encryption at the relay level:
   README Maintenance section.
 - **Protect the administrator login.** Failed logins are throttled per IP
   (5 strikes then a 15-minute lockout), but the panel is plain HTTP, so keep
-  port `ADMIN_PORT` off the public internet entirely.
+  port `ADMIN_PORT` off the public internet entirely. State-changing panel
+  requests (`POST`, `PUT`, `DELETE`) that a browser marks as coming from
+  another site (`Sec-Fetch-Site`, or an `Origin` that does not match the
+  host) are refused with 403, so a web page you visit cannot drive the panel
+  with your saved login or create the administrator account on a fresh relay.
+  Scripts that send neither header are unaffected.
 - **Watch the logs.** Connection open/close and per-client error lines are
   written to stdout; forward them somewhere you can review.
 - **Set event retention.** By default events are stored forever. Use the
@@ -111,9 +116,10 @@ authentication, authorization, or encryption at the relay level:
   and connector updates to an audit table in the database. Open **Audit** in
   the panel, or `GET /api/audit` (authenticated), to page through them. Only
   the most recent 1,000 entries are kept.
-- **Prometheus metrics are unauthenticated.** The `/metrics` endpoint is
-  meant for internal monitoring only. Keep port `ADMIN_PORT` off the public
-  internet to prevent metrics leakage.
+- **Prometheus metrics are unauthenticated by default.** The `/metrics`
+  endpoint is meant for internal monitoring only. Set `METRICS_TOKEN` in the
+  panel to require an `Authorization: Bearer` header, and keep port
+  `ADMIN_PORT` off the public internet to prevent metrics leakage.
 
 ## Known limitations
 
@@ -123,8 +129,9 @@ authentication, authorization, or encryption at the relay level:
   distributed attacker rotating IPs can still open many connections from
   many addresses. Tighten the `MAX_*`, `IP_*`, and `RATE_LIMIT_*`
   variables, or put the relay behind a proxy, for stricter control.
-- No content moderation and no NIP-42 authentication. The relay implements
-  NIP-01, NIP-09 (author deletion) and NIP-40 (expiration); events are kept
+- No content moderation. NIP-42 authentication is only enforced when private
+  relay mode is enabled in the panel. The relay implements NIP-01, NIP-09
+  (author deletion), NIP-40 (expiration) and, optionally, NIP-42; events are kept
   until their NIP-40 expiration, the optional `RETENTION_DAYS` window, or the
   author deletes them.
 - Events stored before an upgrade are not re-validated against newer

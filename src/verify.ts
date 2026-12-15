@@ -31,6 +31,11 @@ export function verifySignature(event: NostrEvent): boolean {
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 
+// Lowercase 64-char hex: event ids, public keys and cursor ids.
+export function isHex64(value: unknown): value is string {
+  return typeof value === 'string' && HEX64.test(value);
+}
+
 // NIP-40: the first "expiration" tag carries a unix timestamp. A malformed
 // value is ignored, as the NIP allows, so a bad tag cannot make an event
 // un-storable.
@@ -47,8 +52,8 @@ export function validateEvent(event: unknown): event is NostrEvent {
   if (typeof event !== 'object' || event === null) return false;
   const e = event as Record<string, unknown>;
   if (
-    typeof e.id !== 'string' || !HEX64.test(e.id) ||
-    typeof e.pubkey !== 'string' || !HEX64.test(e.pubkey) ||
+    !isHex64(e.id) ||
+    !isHex64(e.pubkey) ||
     typeof e.created_at !== 'number' || !Number.isInteger(e.created_at) || e.created_at < 0 ||
     // NIP-01 defines kind as a 16-bit unsigned integer; LocaPeer rejects
     // anything outside 0..65535, so accepting it here would only store events

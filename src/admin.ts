@@ -149,10 +149,62 @@ function writeHead(res: http.ServerResponse, status: number, extra: Record<strin
   });
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extra: Record<string, string> = {}
+): void {
   const data = JSON.stringify(body);
-  writeHead(res, status, { 'Content-Type': 'application/json; charset=utf-8' });
+  writeHead(res, status, { 'Content-Type': 'application/json; charset=utf-8', ...extra });
   res.end(data);
+}
+
+// A request body that is too large or is not valid JSON is the client's fault
+// (400); anything else that fails while answering is the server's (500).
+class BadRequestError extends Error {}
+
+async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  let text: string;
+  try {
+    text = await readBody(req);
+  } catch {
+    throw new BadRequestError('Request body could not be read');
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new BadRequestError('Request body is not valid JSON');
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new BadRequestError('Request body must be a JSON object');
+  }
+  return body as Record<string, unknown>;
+}
+
+// Cross-site request forgery guard for every state-changing request. The panel
+// authenticates with Basic auth, and a browser that answered the native login
+// prompt attaches those credentials to any request for this origin, including
+// a form another site submits; /api/setup needs no credentials at all. Browsers
+// always send Origin on non-GET requests, so a request whose Origin does not
+// name this host (or that Fetch Metadata marks as cross-site) came from another
+// site's page. Clients that are not browsers (curl, scripts) send neither
+// header and are unaffected.
+function isCrossSiteRequest(req: http.IncomingMessage): boolean {
+  // Fetch Metadata is set by the browser and cannot be forged by a page, so it
+  // decides when present (it also survives a proxy that rewrites Host).
+  // "same-site" is refused too: the relay port on the same host is same-site.
+  const site = req.headers['sec-fetch-site'];
+  if (site !== undefined) return site !== 'same-origin' && site !== 'none';
+  const origin = req.headers.origin;
+  if (origin === undefined) return false;
+  try {
+    return new URL(origin).host !== (req.headers.host ?? '');
+  } catch {
+    // "null" (sandboxed frames, file: pages) or a malformed value.
+    return true;
+  }
 }
 
 // The panel is a single inline-script page, so the CSP uses a per-request
@@ -329,6 +381,11 @@ export function startAdminServer(): http.Server {
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url ?? '/').split('?')[0];
     try {
+      if (req.method !== 'GET' && req.method !== 'HEAD' && isCrossSiteRequest(req)) {
+        sendJson(res, 403, { error: 'Cross-site requests are not allowed' });
+        return;
+      }
+
       // Public: the panel shell and the status probe (setup vs login).
       if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         const nonce = crypto.randomBytes(16).toString('base64');
@@ -487,14 +544,14 @@ export function startAdminServer(): http.Server {
         }
         setupInFlight = true;
         try {
-          const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
+          const body = await readJson(req);
           const setupIp = req.socket.remoteAddress ?? 'unknown';
           const errors = await createAdminAccount(body.username, body.password);
           if (errors.length > 0) {
             sendJson(res, 400, { errors });
             return;
           }
-          auditLog('admin_setup', setupIp, String(body.username));
+          auditLog('admin_setup', setupIp, String(body.username).trim());
           sendJson(res, 200, { ok: true });
         } finally {
           setupInFlight = false;
@@ -512,11 +569,12 @@ export function startAdminServer(): http.Server {
       const now = Date.now();
       const lockedFor = loginLockedSeconds(ip, now);
       if (lockedFor > 0) {
-        writeHead(res, 429, { 'Retry-After': String(lockedFor) });
-        res.end(JSON.stringify({
-          error: 'Too many failed attempts - try again later',
-          retryAfterSeconds: lockedFor,
-        }));
+        sendJson(
+          res,
+          429,
+          { error: 'Too many failed attempts - try again later', retryAfterSeconds: lockedFor },
+          { 'Retry-After': String(lockedFor) }
+        );
         return;
       }
 
@@ -528,11 +586,12 @@ export function startAdminServer(): http.Server {
       const creds = parseBasicAuth(req);
       const result = creds ? await verifyAdmin(creds.username, creds.password) : 'denied';
       if (result === 'busy') {
-        writeHead(res, 503, { 'Retry-After': '1' });
-        res.end(JSON.stringify({
-          error: 'The relay is busy hashing passwords - try again',
-          retryAfterSeconds: 1,
-        }));
+        sendJson(
+          res,
+          503,
+          { error: 'The relay is busy hashing passwords - try again', retryAfterSeconds: 1 },
+          { 'Retry-After': '1' }
+        );
         return;
       }
       if (result !== 'ok' || !creds) {
@@ -598,14 +657,15 @@ export function startAdminServer(): http.Server {
       }
 
       if (req.method === 'PUT' && pathname === '/api/settings') {
-        const body = JSON.parse(await readBody(req)) as { values?: Record<string, unknown> };
-        const values = body?.values ?? {};
-        if (typeof values !== 'object' || Array.isArray(values)) {
+        const body = await readJson(req);
+        const values = body.values ?? {};
+        if (typeof values !== 'object' || values === null || Array.isArray(values)) {
           sendJson(res, 400, { error: 'Settings must be an object' });
           return;
         }
-        auditLog('settings_change', ip, JSON.stringify(redactSettings(values)));
-        const errors = settings.setMany(values);
+        const patch = values as Record<string, unknown>;
+        auditLog('settings_change', ip, JSON.stringify(redactSettings(patch)));
+        const errors = settings.setMany(patch);
         if (Object.keys(errors).length > 0) {
           sendJson(res, 400, { errors });
           return;
@@ -625,7 +685,7 @@ export function startAdminServer(): http.Server {
       // needs no Docker access: the connector container restarts itself when
       // the version file changes.
       if (req.method === 'POST' && pathname === '/api/connector') {
-        const body = JSON.parse(await readBody(req)) as { version?: unknown };
+        const body = await readJson(req);
         try {
           const state = await installConnector(body.version);
           auditLog('connector_update', ip, state.managed ?? '');
@@ -653,7 +713,7 @@ export function startAdminServer(): http.Server {
       // current pair, so the panel can replace it without asking for the old
       // password again; the old password stops working immediately.
       if (req.method === 'POST' && pathname === '/api/credentials') {
-        const body = JSON.parse(await readBody(req)) as { username?: unknown; password?: unknown };
+        const body = await readJson(req);
         const errors = await changeAdminCredentials(body.username, body.password);
         if (errors.length > 0) {
           sendJson(res, 400, { errors });
@@ -673,9 +733,14 @@ export function startAdminServer(): http.Server {
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/bans/')) {
-        const target = decodeURIComponent(pathname.slice('/api/bans/'.length));
+        let target: string;
+        try {
+          target = decodeURIComponent(pathname.slice('/api/bans/'.length));
+        } catch {
+          throw new BadRequestError('Malformed address');
+        }
         const removed = unbanIp(target);
-        auditLog('unban', req.socket.remoteAddress ?? 'unknown', target);
+        auditLog('unban', ip, target);
         broadcastStats();
         sendJson(res, removed ? 200 : 404, removed ? { ok: true } : { error: 'Not banned' });
         return;
@@ -691,7 +756,8 @@ export function startAdminServer(): http.Server {
       // Never echo exception text back to the client: error messages can
       // carry attacker-influenced data (and would be rendered by the panel).
       // Log the detail server-side and reply with a generic message.
-      error('[admin] request failed:', err);
+      const badRequest = err instanceof BadRequestError;
+      if (!badRequest) error('[admin] request failed:', err);
       // A failure after the response started (e.g. mid-stream) cannot be
       // answered again; writing headers twice would throw and turn the error
       // into an unhandled rejection.
@@ -699,7 +765,8 @@ export function startAdminServer(): http.Server {
         res.end();
         return;
       }
-      sendJson(res, 400, { error: 'Bad request' });
+      if (badRequest) sendJson(res, 400, { error: 'Bad request' });
+      else sendJson(res, 500, { error: 'Internal server error' });
     }
   });
 

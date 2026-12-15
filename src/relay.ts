@@ -1,10 +1,10 @@
 import { EventEmitter } from 'events';
-import http from 'http';
+import http, { IncomingMessage } from 'http';
+import { Duplex } from 'stream';
 import { WebSocketServer, WebSocket } from 'ws';
-import { IncomingMessage } from 'http';
 import { randomBytes, randomUUID } from 'crypto';
 import { saveEvent, iterateEventPages, StoredEvent, backfillEventSizes, backfillEventExpirations, isExpirationBackfillDone, markExpirationBackfillDone, isSizeBackfillDone, markSizeBackfillDone, DELETION_KIND, MAX_QUERY_LIMIT, acquireConnectionLease, renewConnectionLease, releaseConnectionLease, tryAcquireIpRate, pruneIpState, tryAcquireAuthorWrite, pruneAuthorWrites, pruneOldEventsBatch, pruneExpiredEventsBatch, checkpointWal, reclaimFreePages, initProcessStats, recordProcessStats, LeaseAcquireResult } from './db';
-import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf } from './verify';
+import { validateEvent, verifyEventId, verifySignature, serializeEvent, expirationOf, isHex64 } from './verify';
 import { isTagFilterKey } from './filter';
 import { getClientIp } from './clientip';
 import { strike, isBanned, STRIKE } from './bans';
@@ -461,7 +461,7 @@ function validateFilter(f: unknown): f is Filter {
         if (typeof before !== 'object' || before === null || Array.isArray(before)) return false;
         const { created_at, id } = before as Record<string, unknown>;
         if (!isInt(created_at) || !Number.isSafeInteger(created_at) || created_at < 0 ||
-            typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) return false;
+            !isHex64(id)) return false;
       }
     } else if (isTagFilterKey(key)) {
       // NIP-01 tag filters
@@ -748,7 +748,7 @@ function handleReq(client: Client, data: unknown[]): void {
   for (const raw of rawFilters) {
     if (!validateFilter(raw) || (raw.locapeer_page && (
       rawFilters.length !== 1 || raw.since === undefined || raw['#p']?.length !== 1 ||
-      !/^[0-9a-f]{64}$/.test(raw['#p'][0])
+      !isHex64(raw['#p'][0])
     ))) {
       send(client.ws, ['NOTICE', 'invalid: malformed filter']);
       penalize(client, 'malformed messages', STRIKE.malformedMessage);
@@ -778,7 +778,7 @@ function handleClose(client: Client, data: unknown[]): void {
 function eventIdOf(raw: unknown): string | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const id = (raw as Record<string, unknown>).id;
-  return typeof id === 'string' && /^[0-9a-f]{64}$/.test(id) ? id : null;
+  return isHex64(id) ? id : null;
 }
 
 // Token bucket: refill by elapsed time, reject messages once the bucket is
@@ -854,7 +854,15 @@ function handleMessage(client: Client, raw: string): void {
 
   const verb = data[0];
   try {
-    if (verb === 'AUTH' && isPrivateRelay()) return handleAuth(client, data[1]);
+    if (verb === 'AUTH') {
+      if (isPrivateRelay()) return handleAuth(client, data[1]);
+      // NIP-42 is a valid verb even when this relay does not require it (a
+      // client may answer a challenge issued before private mode was turned
+      // off), so it is declined without counting as a malformed message.
+      const id = eventIdOf(data[1]);
+      if (id) send(client.ws, ['OK', id, false, 'restricted: this relay does not require authentication']);
+      return;
+    }
     if ((verb === 'EVENT' || verb === 'REQ') && !privateRelayAllows(client)) {
       ensureAuthChallenge(client);
       const reason = 'auth-required: authenticate with an allowed public key';
@@ -893,6 +901,22 @@ function cleanupClient(client: Client, token: string): void {
   relayEvents.emit('stats');
 }
 
+// Read once: NIP-11 reports it on every information request.
+const RELAY_VERSION: string = (() => {
+  try {
+    return (require('../package.json') as { version?: string }).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
+
+// NIP-11 clients ask with Accept: application/nostr+json, but the header may
+// list other types too or carry parameters ("application/nostr+json; q=1").
+function acceptsNip11(accept: string | undefined): boolean {
+  if (!accept) return false;
+  return accept.split(',').some((part) => part.split(';')[0].trim().toLowerCase() === 'application/nostr+json');
+}
+
 // Build NIP-11 relay information response.
 function buildNip11(): object {
   return {
@@ -901,7 +925,7 @@ function buildNip11(): object {
     contact: settings.getString('RELAY_CONTACT') || undefined,
     supported_nips: isPrivateRelay() ? [1, 9, 11, 40, 42] : [1, 9, 11, 40],
     software: 'locapeer-relay',
-    version: require('../package.json').version || 'unknown',
+    version: RELAY_VERSION,
     limitation: {
       max_message_length: WS_MAX_PAYLOAD,
       max_subscriptions: settings.getInt('MAX_SUBS'),
@@ -1018,9 +1042,10 @@ export function createRelay(port: number): http.Server {
 
   // Handle HTTP requests: NIP-11 relay information.
   httpServer.on('request', (req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (req.method === 'GET' && (req.url === '/' || req.url === '')) {
+    const pathname = (req.url ?? '/').split('?')[0];
+    if (req.method === 'GET' && (pathname === '/' || pathname === '')) {
       // Check for NIP-11 Accept header.
-      if (req.headers.accept === 'application/nostr+json') {
+      if (acceptsNip11(req.headers.accept)) {
         res.writeHead(200, {
           'Content-Type': 'application/nostr+json',
           'Access-Control-Allow-Origin': '*',
@@ -1038,7 +1063,13 @@ export function createRelay(port: number): http.Server {
   });
 
   // Handle WebSocket upgrades, passing to ws.
-  httpServer.on('upgrade', (req: http.IncomingMessage, socket: import('net').Socket, head: Buffer) => {
+  httpServer.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    // Node hands the raw socket over with no 'error' listener. ws adds its own
+    // inside handleUpgrade, but a socket refused below never reaches it, and a
+    // peer that resets after the 403 would otherwise raise an unhandled
+    // ECONNRESET and take the whole process down.
+    socket.on('error', () => socket.destroy());
+
     // Refuse banned addresses before the WebSocket handshake. A 403 makes
     // clients back off (LocaPeer treats it as a failed connect), whereas an
     // accepted-then-closed socket would invite an immediate reconnect.
@@ -1063,11 +1094,16 @@ export function createRelay(port: number): http.Server {
     }
 
     // Cross-process per-IP rate bucket for connection attempts.
-    let rateOk = false;
+    // A database failure refuses the connection (fail closed) but is not the
+    // client's offence, so only a genuine rate-limit hit earns a strike.
+    let rateOk: boolean;
     try {
       rateOk = tryAcquireIpRate(ip, settings.getInt('IP_CONNECT_RATE'), settings.getInt('IP_CONNECT_BURST'));
     } catch (err) {
       error('[!] ip rate error:', err);
+      send(ws, ['NOTICE', 'error: server busy, try again later']);
+      ws.close();
+      return;
     }
     if (!rateOk) {
       if (strike(ip, 'connection flooding', STRIKE.connectRateLimited)) dropIp(ip);

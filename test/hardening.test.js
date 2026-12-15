@@ -1,0 +1,195 @@
+'use strict';
+
+// Regression tests for the repository audit: each test pins one defect that
+// was fixed so it cannot quietly return.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { PORT, makeEvent, startRelay, connect, wait, waitFor } = require('./helpers');
+const { nextAdminPort, adminFetch, adminAuth, setupAdmin, ADMIN_USER } = require('./admin-helpers');
+
+// Send a WebSocket upgrade and reset the TCP connection as soon as the relay
+// answers, the way a client that drops the line mid-handshake would.
+function upgradeThenReset(headers) {
+  return new Promise((resolve) => {
+    const socket = net.connect(PORT, '127.0.0.1', () => {
+      const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+      socket.write(
+        'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+          'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+          extra +
+          '\r\n'
+      );
+    });
+    socket.once('data', (chunk) => {
+      socket.resetAndDestroy();
+      resolve(chunk.toString().split('\r\n')[0]);
+    });
+    socket.on('error', () => {});
+  });
+}
+
+test('a banned client that resets its connection after the 403 cannot crash the relay', async (t) => {
+  const relay = await startRelay({ AUTOBAN_STRIKES: '1' });
+  t.after(() => relay.kill());
+  const banned = { 'CF-Connecting-IP': '203.0.113.60' };
+
+  const client = await connect(PORT, banned);
+  const event = makeEvent();
+  event.content = 'tampered';
+  client.ws.send(JSON.stringify(['EVENT', event]));
+  await waitFor(() => client.ws.readyState === client.ws.CLOSED);
+
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await upgradeThenReset(banned), 'HTTP/1.1 403 Forbidden');
+  }
+  await wait(300);
+  assert.ok(relay.alive(), `relay died after a reset upgrade:\n${relay.stderr}`);
+  const other = await connect(PORT, { 'CF-Connecting-IP': '203.0.113.61' });
+  other.ws.close();
+});
+
+test('NIP-11 is served for an Accept header listing several types or parameters', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+
+  for (const accept of ['application/nostr+json, */*', 'text/html;q=0.5, Application/Nostr+JSON; q=1']) {
+    const res = await fetch(`http://127.0.0.1:${PORT}/`, { headers: { Accept: accept } });
+    assert.equal(res.status, 200, accept);
+    assert.equal(res.headers.get('content-type'), 'application/nostr+json');
+    assert.equal((await res.json()).software, 'locapeer-relay');
+  }
+  const withQuery = await fetch(`http://127.0.0.1:${PORT}/?probe=1`, { headers: { Accept: 'application/nostr+json' } });
+  assert.equal(withQuery.status, 200);
+  const plain = await fetch(`http://127.0.0.1:${PORT}/`, { headers: { Accept: 'text/html' } });
+  assert.equal(plain.status, 426);
+});
+
+test('AUTH on a public relay is declined without counting as a malformed message', async (t) => {
+  const relay = await startRelay({ AUTOBAN_STRIKES: '1' });
+  t.after(() => relay.kill());
+  const headers = { 'CF-Connecting-IP': '203.0.113.62' };
+
+  const client = await connect(PORT, headers);
+  const auth = makeEvent({ kind: 22242, content: '', tags: [['challenge', 'x'], ['relay', 'ws://127.0.0.1']] });
+  client.ws.send(JSON.stringify(['AUTH', auth]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === auth.id)));
+  const reply = client.messages.find((m) => m[0] === 'OK' && m[1] === auth.id);
+  assert.equal(reply[2], false);
+  assert.match(reply[3], /^restricted:/);
+
+  // One strike would have banned the address; it must still be connected.
+  await wait(200);
+  assert.equal(client.ws.readyState, client.ws.OPEN);
+  client.ws.close();
+});
+
+test('admin API refuses cross-site state changes, including first-run setup', async (t) => {
+  const port = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(port) });
+  t.after(() => relay.kill());
+  const json = { 'Content-Type': 'application/json' };
+  const setupBody = JSON.stringify({ username: 'intruder', password: 'longenough' });
+
+  // A page on another site cannot create the admin account...
+  for (const crossSite of [
+    { Origin: 'https://evil.example' },
+    { Origin: 'null' },
+    { 'Sec-Fetch-Site': 'cross-site', Origin: `http://127.0.0.1:${port}` },
+    { 'Sec-Fetch-Site': 'same-site' },
+  ]) {
+    const res = await adminFetch(port, '/api/setup', {
+      method: 'POST',
+      headers: { ...json, ...crossSite },
+      body: setupBody,
+    });
+    assert.equal(res.res.status, 403, JSON.stringify(crossSite));
+  }
+  assert.equal((await adminFetch(port, '/api/status')).body.setupRequired, true);
+
+  // ...while the panel itself (same origin) and non-browser clients work.
+  await setupAdmin(port);
+  const auth = { Authorization: adminAuth(), ...json };
+  const sameOrigin = await adminFetch(port, '/api/settings', {
+    method: 'PUT',
+    headers: { ...auth, Origin: `http://127.0.0.1:${port}`, 'Sec-Fetch-Site': 'same-origin' },
+    body: JSON.stringify({ values: { MAX_SUBS: 21 } }),
+  });
+  assert.equal(sameOrigin.res.status, 200);
+
+  // Valid credentials do not make a forged request acceptable.
+  const forged = await adminFetch(port, '/api/credentials', {
+    method: 'POST',
+    headers: { ...auth, Origin: 'https://evil.example' },
+    body: JSON.stringify({ username: 'intruder', password: 'longenough' }),
+  });
+  assert.equal(forged.res.status, 403);
+  const still = await adminFetch(port, '/api/stats', { headers: { Authorization: adminAuth() } });
+  assert.equal(still.res.status, 200, `credentials for ${ADMIN_USER} must be unchanged`);
+
+  // Read-only requests are not affected by the guard.
+  const read = await adminFetch(port, '/api/stats', {
+    headers: { Authorization: adminAuth(), Origin: 'https://evil.example' },
+  });
+  assert.equal(read.res.status, 200);
+});
+
+test('admin API answers 400 for malformed bodies and JSON content types for throttling', async (t) => {
+  const port = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(port) });
+  t.after(() => relay.kill());
+
+  for (const body of ['{not json', '[1,2]', 'null']) {
+    const res = await adminFetch(port, '/api/setup', { method: 'POST', body });
+    assert.equal(res.res.status, 400, body);
+  }
+  await setupAdmin(port);
+  const bad = 'Basic ' + Buffer.from('admin:wrong-password').toString('base64');
+  let last;
+  for (let i = 0; i < 6; i++) last = await adminFetch(port, '/api/stats', { headers: { Authorization: bad } });
+  assert.equal(last.res.status, 429);
+  assert.match(last.res.headers.get('content-type'), /^application\/json/);
+  assert.ok(last.body.retryAfterSeconds > 0);
+});
+
+test('a PORT with trailing garbage is refused at startup', async (t) => {
+  // The database opens while modules load, before the port is checked.
+  const dbPath = path.join(__dirname, '.tmp', `port-${process.pid}.db`);
+  t.after(() => {
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(dbPath + suffix, { force: true });
+  });
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'dist', 'index.js')], {
+    env: { ...process.env, PORT: '7777abc', DB_PATH: dbPath },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const code = await new Promise((resolve) => child.once('exit', resolve));
+  assert.equal(code, 1);
+  assert.match(stderr, /Invalid PORT "7777abc"/);
+});
+
+test('shutdown finishes promptly while an admin live-stats stream is open', async (t) => {
+  const port = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(port) });
+  t.after(() => relay.kill());
+  await setupAdmin(port);
+
+  const controller = new AbortController();
+  const stream = await fetch(`http://127.0.0.1:${port}/api/stats/stream`, {
+    headers: { Authorization: adminAuth() },
+    signal: controller.signal,
+  });
+  assert.equal(stream.status, 200);
+  t.after(() => controller.abort());
+
+  const started = Date.now();
+  relay.child.kill('SIGTERM');
+  const code = await new Promise((resolve) => relay.child.once('exit', resolve));
+  assert.equal(code, 0);
+  assert.ok(Date.now() - started < 3000, 'expected a prompt graceful exit');
+});
