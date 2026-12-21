@@ -1094,8 +1094,8 @@ function cleanupClient(client: Client, token: string): void {
   relayEvents.emit('stats');
 }
 
-// Read once: NIP-11 reports it on every information request.
-const RELAY_VERSION: string = (() => {
+// Read once: NIP-11, the admin panel and every stats frame report it.
+export const RELAY_VERSION: string = (() => {
   try {
     return (require('../package.json') as { version?: string }).version || 'unknown';
   } catch {

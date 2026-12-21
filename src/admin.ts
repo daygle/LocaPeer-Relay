@@ -4,7 +4,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, countAuditLog, AUDIT_RETENTION_ROWS, listActiveBans, countActiveBans, unbanIp } from './db';
-import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, relayEvents } from './relay';
+import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, RELAY_VERSION, relayEvents } from './relay';
 import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { getRecentIssues, log, error } from './log';
 import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector, type ConnectorState } from './connector';
@@ -244,26 +244,6 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-function readVersion(): string {
-  let version = 'unknown';
-  try {
-    const pkg = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')
-    ) as { version?: string };
-    version = pkg.version ?? version;
-  } catch {
-    // version stays 'unknown'
-  }
-  return version;
-}
-
-// Read once: /api/status, /api/health and every stats frame report it.
-const VERSION = readVersion();
-
-function getVersion(): string {
-  return VERSION;
-}
-
 // The connector's version report comes from the tunnel container, so when it
 // is missing the tunnel status explains why (not running, not connected).
 function connectorResponse(state: ConnectorState): ConnectorState & { tunnel: TunnelStatus } {
@@ -298,7 +278,7 @@ function getStats(): Record<string, unknown> {
   // values are instant and the others' are read from their latest heartbeat.
   const otherProcesses = getOtherProcessStats(PROCESS_ID);
   return {
-    version: getVersion(),
+    version: RELAY_VERSION,
     startedAt: STARTED_AT,
     connections: countLiveConnections(),
     maxConnectionsSeen: Math.max(getMaxConnectionsSeen(), getSharedMaxConnections()),
@@ -405,7 +385,7 @@ export function startAdminServer(): http.Server {
       }
 
       if (req.method === 'GET' && pathname === '/api/status') {
-        sendJson(res, 200, { setupRequired: !isAdminConfigured(), version: getVersion() });
+        sendJson(res, 200, { setupRequired: !isAdminConfigured(), version: RELAY_VERSION });
         return;
       }
 
@@ -415,7 +395,7 @@ export function startAdminServer(): http.Server {
       if (req.method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, {
           ok: true,
-          version: getVersion(),
+          version: RELAY_VERSION,
           connections: countLiveConnections(),
           events: countEvents(),
           tunnel: getTunnelStatus(),
