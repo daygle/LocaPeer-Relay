@@ -119,13 +119,14 @@
     padding: 2px 10px;
     font-family: var(--mono);
   }
+  .chip:empty { display: none; }
   #history { display: block; width: 100%; height: 120px; }
   .field { margin-bottom: 15px; }
   .field:last-child { margin-bottom: 0; }
   .field label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 5px; color: var(--text); }
-  .field .help { font-size: 12px; color: var(--muted); margin: 5px 0 0; line-height: 1.55; }
-  .field .help code { background: var(--panel-2); border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; font-family: var(--mono); font-size: 11px; }
-  input[type=number], input[type=password], input[type=text] {
+  .help { font-size: 12px; color: var(--muted); margin: 5px 0 0; line-height: 1.55; }
+  .help code { background: var(--panel-2); border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; font-family: var(--mono); font-size: 11px; }
+  input[type=number], input[type=password], input[type=text], select, textarea {
     width: 100%;
     background: var(--panel-2);
     border: 1px solid var(--border-strong);
@@ -135,9 +136,10 @@
     font-size: 14px;
     transition: border-color .15s ease;
   }
-  input:focus { border-color: var(--accent); }
+  textarea { font-family: var(--mono); resize: vertical; min-height: 76px; }
+  :is(input, select, textarea):focus { border-color: var(--accent); }
   .row { display: flex; gap: 8px; align-items: center; }
-  .row input { flex: 1; min-width: 0; }
+  .row :is(input, select, textarea) { flex: 1; min-width: 0; }
   /* On/off settings: a switch in place of a 1/0 number box. */
   .switch { display: inline-flex; align-items: center; gap: 10px; }
   .switch input {
@@ -198,8 +200,12 @@
   .range button:hover { background: rgba(91, 124, 250, 0.1); color: var(--text); }
   .range button[aria-pressed="true"] { background: rgba(91, 124, 250, 0.18); color: var(--text); }
   /* The accent fill hides the browser's default ring, so draw one. */
-  :is(button, input, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  :is(button, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   .toast { font-size: 13px; padding: 8px 12px; border-radius: 8px; }
+  /* A setting can be saved anywhere on a long page, so its outcome is pinned to
+     the window instead of sitting beside a heading that has scrolled away. */
+  #toast { position: fixed; right: 20px; bottom: 20px; z-index: 10; max-width: calc(100vw - 40px); }
+  #toast:not(:empty) { background: var(--panel); border: 1px solid currentColor; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
   .toast.ok { background: rgba(123, 216, 143, 0.12); color: var(--accent-2); }
   .toast.err { background: rgba(224, 84, 107, 0.14); color: var(--danger); }
   .err-field { border-color: var(--danger) !important; }
@@ -220,11 +226,16 @@
   .bans-table th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 0 10px 8px 0; }
   .bans-table td { padding: 9px 10px 9px 0; border-top: 1px solid var(--border); vertical-align: middle; }
   .bans-table td.ip { font-family: var(--mono); white-space: nowrap; }
+  .bans-table td.detail { min-width: 180px; overflow-wrap: anywhere; }
   .bans-table td.nowrap { white-space: nowrap; }
   @media (max-width: 560px) {
     body { padding: 20px 14px 36px; }
     .auth-card { padding: 22px 18px; margin-top: 4vh; }
-    input[type=number], input[type=password], input[type=text] { font-size: 16px; }
+    input[type=number], input[type=password], input[type=text], select, textarea { font-size: 16px; }
+    .nav { gap: 2px; }
+    /* Keep the Unban button on screen instead of behind a sideways scroll. */
+    .bans-table .minor { display: none; }
+    .nav .tab { padding: 7px 9px; }
     button, button.link, .nav .tab, .bans-table button { min-height: 44px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -239,6 +250,7 @@
   [role=status], .help { overflow-wrap: anywhere; }
   .empty { color: var(--muted); font-size: 13px; }
   .url-box { font-family: var(--mono); font-size: 12px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; word-break: break-all; margin: 0 0 12px; }
+  .url-actions { margin: 0 0 12px; }
   ol.steps { margin: 0; padding-left: 20px; font-size: 13px; color: var(--muted); line-height: 1.7; }
   ol.steps b { color: var(--text); font-weight: 550; }
   .dot-ok { color: var(--accent-2); }
@@ -270,9 +282,8 @@
     </nav>
     <div id="dashboard-view">
       <div class="banner">
-        Administrator panel - internal access only. Do not expose this port publicly (do not add it to the
-        Cloudflare tunnel or a public reverse proxy). Settings apply immediately, including the tunnel
-        token, which the bundled cloudflared container applies within a few seconds.
+        Internal access only. Do not expose this port publicly, through the Cloudflare tunnel or through a
+        public reverse proxy.
       </div>
       <p class="lead" id="stats-status" role="status"></p>
       <div class="stats" id="stats"></div>
@@ -300,6 +311,10 @@
         <h2>Firewall Block List</h2>
         <p class="lead">Active bans as plain text, one IP per line:</p>
         <div class="url-box" id="banlist-url"></div>
+        <div class="actions url-actions">
+          <button class="secondary" type="button" id="banlist-copy" hidden>Copy URL</button>
+          <span class="toast" id="banlist-toast" role="status"></span>
+        </div>
         <ol class="steps">
           <li>In OPNsense, go to <b>Firewall → Aliases</b> and add an alias of type <b>URL Table (IPs)</b> with the URL above and a refresh frequency (e.g. 1 hour).</li>
           <li>Add a <b>block</b> rule on the WAN interface with that alias as the source.</li>
@@ -339,9 +354,8 @@
     <div id="settings-view" class="hidden">
       <div class="section-head">
         <h2>Settings</h2>
-        <span class="spacer"></span>
-        <span id="toast" class="toast" role="status"></span>
       </div>
+      <span id="toast" class="toast" role="status"></span>
       <p class="lead">A setting saves when you leave its field or change a switch.</p>
       <div id="settings"></div>
       <button class="secondary hidden" id="settings-retry" type="button">Retry unsaved settings</button>
@@ -440,7 +454,14 @@ function leavePanel(message) {
   $('logs-status').textContent = '';
   $('logs-refresh').disabled = false;
   $('bans-count').textContent = '';
+  auditRequest++;
+  auditOffset = 0;
+  auditTotal = 0;
+  $('audit-list').replaceChildren();
+  $('audit-refresh').disabled = false;
+  for (const id of ['audit-count', 'audit-page', 'audit-status']) $(id).textContent = '';
   $('banlist-url').textContent = '';
+  $('banlist-copy').hidden = true;
   $('stats').replaceChildren();
   $('history-current').textContent = '';
   $('history').width = $('history').width; // clear the previous session's drawing
@@ -450,7 +471,7 @@ function leavePanel(message) {
   $('connector-update').hidden = true;
   $('connector-reset').hidden = true;
   $('version').textContent = '';
-  for (const id of ['toast', 'bans-toast', 'acct-toast', 'connector-toast']) $(id).textContent = '';
+  for (const id of ['toast', 'bans-toast', 'acct-toast', 'connector-toast', 'banlist-toast']) $(id).textContent = '';
   showLogin(message);
 }
 
@@ -604,6 +625,7 @@ function fmtUptime(s) {
   return m + 'm ' + (s % 60) + 's';
 }
 
+let shownStats = [];
 function renderStats(s) {
   if (!statsLive) $('stats-status').textContent = 'Live updates connected.';
   statsLive = true;
@@ -622,20 +644,31 @@ function renderStats(s) {
   const [dot, label] = labels[tunnel.state] || ['dot-off', 'Unknown'];
   const tunnelHtml = '<span class="' + dot + '">&#9679;</span> ' + label;
   const connectorHtml = tunnel.version ? esc(tunnel.version) : '\u2014';
-  $('stats').innerHTML = [
+  const cards = [
     ['Active connections', s.connections],
     ['Peak connections', s.maxConnectionsSeen],
-    ['Events stored', s.events],
+    ['Events stored', s.events.toLocaleString()],
     ['Database size', fmtBytes(s.dbSizeBytes)],
     ['Uptime', fmtUptime(s.uptimeSeconds)],
     ['Tunnel', tunnelHtml, ' status'],
     ['Connector', connectorHtml, ' status'],
     ['Banned IPs', s.bansActive ?? 0],
-    ['Free pages', s.dbFreePages ?? 0],
+    ['Reclaimable space', fmtBytes(s.dbFreeBytes ?? 0)],
     ['Space reclaimed', fmtBytes(s.dbReclaimedBytes ?? 0)],
-  ].map(([k, v, cls], i) =>
-    '<div class="card"><div class="k">' + k + '</div><div class="v' + (cls || '') + '"' + (i === 4 ? ' id="stat-uptime"' : '') + '>' + (cls ? v : esc(v)) + '</div></div>'
-  ).join('');
+  ].map(([k, v, cls]) => [k, cls ? v : esc(v), cls || '']);
+  // Frames arrive up to four times a second. Build the cards once and then
+  // touch only the values that changed, so selected text survives an update.
+  const values = $('stats').querySelectorAll('.v');
+  if (values.length !== cards.length) {
+    $('stats').innerHTML = cards.map(([k, v, cls]) =>
+      '<div class="card"><div class="k">' + k + '</div><div class="v' + cls + '"' + (k === 'Uptime' ? ' id="stat-uptime"' : '') + '>' + v + '</div></div>'
+    ).join('');
+  } else {
+    cards.forEach(([, v], i) => {
+      if (shownStats[i] !== v) values[i].innerHTML = v;
+    });
+  }
+  shownStats = cards.map(([, v]) => v);
   const detail = $('tunnel-error');
   const parts = [];
   if (tunnel.state !== 'connected' && tunnel.reason) parts.push(tunnel.reason);
@@ -774,7 +807,7 @@ function drawHistory() {
     ? `Connection history for ${rangeWords}. Latest sample ${last}.`
     : 'Connection history. Waiting for data.');
 
-  const padL = 8, padR = 8, padT = 10, padB = 20;
+  const padL = 8, padR = 8, padT = 18, padB = 20;
   const w = cssWidth - padL - padR;
   const h = cssHeight - padT - padB;
   if (w <= 0 || h <= 0) return;
@@ -806,6 +839,12 @@ function drawHistory() {
     ctx.lineTo(padL + w, gy);
     ctx.stroke();
   }
+
+  // scale: the value of the top grid line
+  ctx.fillStyle = '#8790a5';
+  ctx.font = '11px ' + FONT;
+  ctx.textAlign = 'left';
+  ctx.fillText(yMax.toLocaleString() + (yMax === 1 ? ' connection' : ' connections'), padL, padT - 5);
 
   // area fill under the line
   const grad = ctx.createLinearGradient(0, padT, 0, padT + h);
@@ -865,12 +904,14 @@ function handleSseFrame(frame) {
 
 // Live stats via Server-Sent Events. fetch() (not EventSource) so the auth
 // header can be sent; reconnects automatically on transient failures.
+const STREAM_SILENCE_MS = 75_000;
 async function startStatsStream() {
   stopStatsStream();
   $('stats-status').textContent = 'Connecting to live updates…';
   const ac = new AbortController();
   const token = creds;
   statsAbort = ac;
+  let silence;
   while (!ac.signal.aborted) {
     let retryDelay = 2000;
     try {
@@ -889,8 +930,16 @@ async function startStatsStream() {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      // The server writes every 30 seconds. A connection that died without
+      // closing (sleep, network change) would otherwise look live for ever.
+      const heard = () => {
+        clearTimeout(silence);
+        silence = setTimeout(() => reader.cancel().catch(() => {}), STREAM_SILENCE_MS);
+      };
+      heard();
       while (true) {
         const { done, value } = await reader.read();
+        heard();
         if (done) break;
         if (ac.signal.aborted) return;
         buffer += decoder.decode(value, { stream: true });
@@ -902,6 +951,8 @@ async function startStatsStream() {
       }
     } catch (e) {
       if (ac.signal.aborted) return; // intentional stop
+    } finally {
+      clearTimeout(silence);
     }
     if (!ac.signal.aborted) {
       statsLive = false;
@@ -930,7 +981,7 @@ setInterval(() => {
   if (!statsLive || $('panel-view').classList.contains('hidden')) return;
   if (statsStartedAt) {
     const el = $('stat-uptime');
-    if (el) el.textContent = fmtUptime(Math.floor((Date.now() - statsStartedAt) / 1000));
+    if (el) el.textContent = fmtUptime(Math.max(0, Math.floor((Date.now() - statsStartedAt) / 1000)));
   }
   const last = HISTORY.length ? HISTORY[HISTORY.length - 1].connections : 0;
   pushSample(last);
@@ -942,6 +993,8 @@ function settingIsOn(value) {
   const n = Number(value);
   return Number.isInteger(n) ? n !== 0 : true;
 }
+
+const LOG_LEVELS = [['info', 'Info - all messages'], ['error', 'Error - warnings and errors only']];
 
 async function loadSettings() {
   const data = await api('/api/settings');
@@ -975,6 +1028,11 @@ async function loadSettings() {
               <input id="f-${def.key}" type="checkbox" role="switch" data-switch="${def.key}" ${describedBy}${settingIsOn(raw) ? ' checked' : ''}>
               <span class="state" data-state="${def.key}" aria-hidden="true">${settingIsOn(raw) ? 'On' : 'Off'}</span>
             </span>`
+          : def.format === 'logLevel'
+          ? `<div class="row"><select id="f-${def.key}" ${describedBy}>${LOG_LEVELS.map(([value, label]) =>
+              `<option value="${value}"${value === raw ? ' selected' : ''}>${label}</option>`).join('')}</select></div>`
+          : def.format === 'pubkeys'
+          ? `<div class="row"><textarea id="f-${def.key}" ${describedBy} rows="3" spellcheck="false" autocapitalize="off">${esc(raw)}</textarea></div>`
           : `<div class="row">
               <input id="f-${def.key}" type="${type}" ${describedBy}${range}${def.secret ? ' autocomplete="new-password"' : ''} value="${esc(raw)}">
               ${toggle}
@@ -1036,6 +1094,7 @@ function renderConnector() {
   const reset = $('connector-reset');
   update.disabled = false;
   reset.disabled = false;
+  $('connector-check').disabled = false;
   if (!state) {
     chip.textContent = '';
     summary.textContent = '';
@@ -1162,17 +1221,32 @@ function toastInto(el, msg, ok) {
 // The URL must carry the token the relay actually holds: an unsaved or refused
 // token would 401 the download, so the field's text is not the source here.
 function renderBanlistUrl() {
+  $('banlist-copy').hidden = !defs.length || String(savedValues.BANLIST_ENABLED) === '0';
   if (!defs.length) {
     $('banlist-url').textContent = 'Block list URL available after settings load.';
     return;
   }
   if (String(savedValues.BANLIST_ENABLED) === '0') {
-    $('banlist-url').textContent = 'Firewall ban feed is disabled.';
+    $('banlist-url').textContent = 'The block list is turned off. Turn on Firewall Ban Feed in Settings to use it.';
     return;
   }
   const token = String(savedValues.BANLIST_TOKEN ?? '').trim();
   $('banlist-url').textContent = location.origin + '/api/banlist.txt' + (token ? '?token=' + encodeURIComponent(token) : '');
 }
+
+$('banlist-copy').addEventListener('click', async () => {
+  const box = $('banlist-url');
+  let copied = false;
+  // The clipboard API needs a secure context, and the panel is normally plain
+  // HTTP on a LAN address, so fall back to copying a selection.
+  try { await navigator.clipboard.writeText(box.textContent); copied = true; } catch {
+    const selection = getSelection();
+    selection.selectAllChildren(box);
+    copied = document.execCommand('copy');
+    if (copied) selection.removeAllRanges();
+  }
+  toastInto($('banlist-toast'), copied ? 'Copied.' : 'Could not copy. The URL is selected; copy it from there.', copied);
+});
 
 let bansRequest = 0;
 async function loadBans() {
@@ -1191,13 +1265,13 @@ async function loadBans() {
     const now = Date.now();
     $('bans-list').innerHTML = `
       <table class="bans-table">
-        <thead><tr><th scope="col">IP</th><th scope="col">Reason</th><th scope="col">Strikes</th><th scope="col">Ban #</th><th scope="col">Expires</th><th scope="col">Action</th></tr></thead>
+        <thead><tr><th scope="col">IP</th><th scope="col">Reason</th><th scope="col" class="minor">Strikes</th><th scope="col" class="minor">Times Banned</th><th scope="col">Expires</th><th scope="col">Action</th></tr></thead>
         <tbody>${data.bans.map((b) => `
           <tr>
             <td class="ip">${esc(b.ip)}</td>
             <td>${esc(b.reason)}</td>
-            <td>${esc(b.strikes)}</td>
-            <td>${esc(b.banCount)}</td>
+            <td class="minor">${esc(b.strikes)}</td>
+            <td class="minor">${esc(b.banCount)}</td>
             <td class="nowrap">${esc(fmtRemaining(b.expiresAt - now))}</td>
             <td><button class="secondary" type="button" data-unban="${esc(b.ip)}" aria-label="Unban ${esc(b.ip)}">Unban</button></td>
           </tr>`).join('')}
@@ -1207,8 +1281,14 @@ async function loadBans() {
       btn.addEventListener('click', async () => {
         btn.disabled = true;
         try {
-          await api('/api/bans/' + encodeURIComponent(btn.dataset.unban), { method: 'DELETE' });
-          bansToast('Unbanned ' + btn.dataset.unban + '.', true);
+          try {
+            await api('/api/bans/' + encodeURIComponent(btn.dataset.unban), { method: 'DELETE' });
+            bansToast('Unbanned ' + btn.dataset.unban + '.', true);
+          } catch (e) {
+            // Expired or lifted elsewhere since the list loaded: reload it.
+            if (e.status !== 404) throw e;
+            bansToast(btn.dataset.unban + ' was no longer banned.', true);
+          }
           await loadBans();
           if (!$('bans-view').classList.contains('hidden') && document.activeElement === document.body) refresh.focus();
         } catch (e) {
@@ -1240,7 +1320,13 @@ function settingValue(def) {
   return def.bool ? (input.checked ? '1' : '0') : input.value;
 }
 
-function setFieldError(key, message) {
+function showSwitch(key) {
+  const input = $('f-' + key);
+  input.checked = settingIsOn(savedValues[key]);
+  document.querySelector('[data-state="' + key + '"]').textContent = input.checked ? 'On' : 'Off';
+}
+
+function setFieldError(key, message, retry = true) {
   const input = $('f-' + key);
   const slot = $('err-' + key);
   if (!input || !slot) return;
@@ -1249,7 +1335,7 @@ function setFieldError(key, message) {
   else input.removeAttribute('aria-invalid');
   slot.textContent = message;
   slot.hidden = !message;
-  if (message) failedSettings.add(key);
+  if (message && retry) failedSettings.add(key);
   else failedSettings.delete(key);
   $('settings-retry').classList.toggle('hidden', failedSettings.size === 0);
 }
@@ -1278,8 +1364,7 @@ async function resetSetting(def) {
     const data = await api('/api/settings', jsonRequest('PUT', { values: { [key]: null } }));
     applySettingResponse(key, data);
     if (def.bool) {
-      input.checked = settingIsOn(savedValues[key]);
-      document.querySelector('[data-state="' + key + '"]').textContent = input.checked ? 'On' : 'Off';
+      showSwitch(key);
     } else {
       input.value = savedValues[key];
     }
@@ -1328,7 +1413,10 @@ async function saveSetting(def) {
       } catch (error) {
         if (error instanceof AuthError) return;
         if (state.next === undefined && settingValue(def) === next) {
-          setFieldError(key, error.fields?.[key] || error.message);
+          // A refused switch goes back to what the relay is doing: left where
+          // it was clicked it would show a protection as on when it is off.
+          if (def.bool) showSwitch(key);
+          setFieldError(key, error.fields?.[key] || error.message, !def.bool);
           toast('Setting could not be saved.', false);
         }
       }
@@ -1406,31 +1494,49 @@ function auditLabel(action) {
   return AUDIT_LABELS[action] || String(action).replace(/_/g, ' ');
 }
 
-async function loadAudit() {
-  const refresh = $('audit-refresh');
-  if (refresh.disabled) return;
-  refresh.disabled = true;
-  $('audit-status').textContent = 'Loading audit log…';
+// Settings changes are recorded as JSON; show them by the names used in Settings.
+function auditDetail(entry) {
+  const detail = entry.detail || '';
+  if (entry.action !== 'settings_change') return detail;
   try {
-    let data = await api('/api/audit?limit=' + AUDIT_PAGE_SIZE + '&offset=' + auditOffset);
+    return Object.entries(JSON.parse(detail)).map(([key, value]) => {
+      const def = defs.find((d) => d.key === key);
+      const shown = value === null ? 'reset to default'
+        : value === '' ? 'cleared'
+        : def?.bool ? (settingIsOn(value) ? 'On' : 'Off')
+        : value;
+      return (def ? def.label : key) + ': ' + shown;
+    }).join('; ');
+  } catch { return detail; }
+}
+
+let auditRequest = 0;
+// The offset is committed only once its page has loaded, so a quick second
+// click or a failed request cannot leave the pager ahead of the rows shown.
+async function loadAudit(offset = auditOffset) {
+  const request = ++auditRequest;
+  const refresh = $('audit-refresh');
+  refresh.disabled = $('audit-newer').disabled = $('audit-older').disabled = true;
+  $('audit-status').textContent = 'Loading audit log…';
+  const page = (from) => api('/api/audit?limit=' + AUDIT_PAGE_SIZE + '&offset=' + from);
+  try {
+    let data = await page(offset);
     // Retention can shave the tail off while a page is open; step back to the
     // last page that still has entries instead of showing an empty one.
-    if (!data.entries.length && data.total > 0 && auditOffset > 0) {
-      auditOffset = Math.max(0, Math.floor((data.total - 1) / AUDIT_PAGE_SIZE) * AUDIT_PAGE_SIZE);
-      data = await api('/api/audit?limit=' + AUDIT_PAGE_SIZE + '&offset=' + auditOffset);
+    if (!data.entries.length && data.total > 0 && offset > 0) {
+      offset = Math.floor((data.total - 1) / AUDIT_PAGE_SIZE) * AUDIT_PAGE_SIZE;
+      data = await page(offset);
     }
+    if (request !== auditRequest) return;
+    auditOffset = offset;
     auditTotal = data.total;
-    $('audit-count').textContent = auditTotal;
+    $('audit-count').textContent = auditTotal.toLocaleString();
     $('audit-retention').textContent = data.retention.toLocaleString();
-    $('audit-status').textContent = data.entries.length
-      ? ''
-      : auditTotal ? 'No entries on this page.' : 'No audit entries yet.';
+    $('audit-status').textContent = data.entries.length ? '' : 'No audit entries yet.';
     $('audit-page').textContent = auditTotal
       ? 'Page ' + (Math.floor(auditOffset / AUDIT_PAGE_SIZE) + 1) + ' of ' +
         Math.ceil(auditTotal / AUDIT_PAGE_SIZE)
       : '';
-    $('audit-newer').disabled = auditOffset === 0;
-    $('audit-older').disabled = auditOffset + AUDIT_PAGE_SIZE >= auditTotal;
     $('audit-list').innerHTML = data.entries.length ? `
       <table class="bans-table">
         <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">IP</th><th scope="col">Detail</th></tr></thead>
@@ -1439,28 +1545,24 @@ async function loadAudit() {
             <td class="nowrap">${esc(new Date(entry.ts * 1000).toLocaleString())}</td>
             <td class="nowrap">${esc(auditLabel(entry.action))}</td>
             <td class="ip">${esc(entry.ip || '—')}</td>
-            <td>${esc(entry.detail || '')}</td>
+            <td class="detail">${esc(auditDetail(entry))}</td>
           </tr>`).join('')}</tbody>
       </table>` : '';
   } catch (error) {
-    if (error instanceof AuthError) return;
+    if (error instanceof AuthError || request !== auditRequest) return;
     $('audit-status').textContent = 'Failed to load the audit log. ' + error.message;
   } finally {
-    refresh.disabled = false;
+    if (request === auditRequest) {
+      refresh.disabled = false;
+      $('audit-newer').disabled = auditOffset === 0;
+      $('audit-older').disabled = auditOffset + AUDIT_PAGE_SIZE >= auditTotal;
+    }
   }
 }
 
-$('audit-refresh').addEventListener('click', loadAudit);
-$('audit-newer').addEventListener('click', () => {
-  auditOffset = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
-  loadAudit();
-});
-$('audit-older').addEventListener('click', () => {
-  if (auditOffset + AUDIT_PAGE_SIZE < auditTotal) {
-    auditOffset += AUDIT_PAGE_SIZE;
-    loadAudit();
-  }
-});
+$('audit-refresh').addEventListener('click', () => loadAudit());
+$('audit-newer').addEventListener('click', () => loadAudit(Math.max(0, auditOffset - AUDIT_PAGE_SIZE)));
+$('audit-older').addEventListener('click', () => loadAudit(auditOffset + AUDIT_PAGE_SIZE));
 
 function showView(name) {
   for (const tab of document.querySelectorAll('.tab')) {
@@ -1476,9 +1578,21 @@ function showView(name) {
   if (name === 'audit') loadAudit();
 }
 
-for (const tab of document.querySelectorAll('.tab')) {
-  tab.addEventListener('click', () => showView(tab.dataset.view));
+// The open page lives in the URL hash, so reload, bookmarks and the browser's
+// back button all work.
+function viewFromHash() {
+  const name = location.hash.slice(1);
+  return [...document.querySelectorAll('.tab')].some((tab) => tab.dataset.view === name) ? name : 'dashboard';
 }
+for (const tab of document.querySelectorAll('.tab')) {
+  tab.addEventListener('click', () => {
+    if (viewFromHash() === tab.dataset.view) showView(tab.dataset.view);
+    else location.hash = tab.dataset.view;
+  });
+}
+window.addEventListener('hashchange', () => {
+  if (!$('panel-view').classList.contains('hidden')) showView(viewFromHash());
+});
 
 async function openSettings() {
   const retry = $('settings-retry');
@@ -1504,8 +1618,8 @@ function enterPanel() {
   auth.replaceChildren();
   $('panel-view').classList.remove('hidden');
   $('logout').classList.remove('hidden');
-  showView('dashboard');
-  if (moveFocus) document.querySelector('[data-view="dashboard"]').focus();
+  showView(viewFromHash());
+  if (moveFocus) document.querySelector('.tab.active').focus();
   openSettings();
   startStatsStream();
 }

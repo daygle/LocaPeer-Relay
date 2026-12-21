@@ -246,7 +246,11 @@ or close the tab.
 
 Settings save when you leave a field or change a switch. A rejected value is
 marked beside the field. You can correct it in place or use **Retry unsaved
-settings** after a connection problem.
+settings** after a connection problem. A switch the relay refuses returns to its
+previous position.
+
+Each page has its own address (for example `http://<host>:8080/#settings`), so
+reload, bookmarks and the browser's back button work.
 
 Open **Logs** for the most recent 100 warnings and errors from the relay
 process. The panel retains short summaries in memory and clears them on
@@ -420,7 +424,7 @@ pages in small batches every hour, and again right after a retention prune, so
 neither the WAL nor the database file keeps growing with deleted data. Kind-5
 deletion events are kept regardless of `RETENTION_DAYS`, so a deleted event
 stays deleted and cannot be republished after its tombstone would otherwise
-have aged out. The administrator panel shows the free page count and the bytes
+have aged out. The administrator panel shows the reclaimable space and the bytes
 reclaimed since startup, and `/metrics` exposes `relay_db_free_pages`,
 `relay_db_free_bytes` and `relay_db_reclaimed_bytes_total`.
 

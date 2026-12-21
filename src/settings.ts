@@ -281,7 +281,7 @@ export const SETTING_DEFS: SettingDef[] = [
     group: 'Monitoring', label: 'Metrics Bearer Token',
     help: 'Optional token for the Authorization: Bearer header on /metrics.' },
   { key: 'LOG_LEVEL', kind: 'string', default: 'info', format: 'logLevel',
-    group: 'Logging', label: 'Log Level', help: 'Use info or error.' },
+    group: 'Logging', label: 'Log Level', help: 'How much the relay writes to its console log. Warnings and errors are always written.' },
   { key: 'LOG_REDACT_CLIENT_IPS', kind: 'int', default: 0, min: 0, max: 1, bool: true,
     group: 'Logging', label: 'Redact Client IPs in Logs',
     help: 'Hide client addresses in console logs. Admin bans and the audit database retain addresses.' },
