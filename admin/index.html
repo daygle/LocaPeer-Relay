@@ -63,6 +63,12 @@
   }
   .nav .tab:hover { color: var(--text); background: rgba(91, 124, 250, 0.08); }
   .nav .tab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+  /* The pages inside one main tab. */
+  .subnav { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .subnav button { background: none; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 8px 12px; font-size: 13px; }
+  .subnav button:hover { color: var(--text); background: none; }
+  .subnav button[aria-current] { color: var(--text); border-bottom-color: var(--accent); }
+  .subnav button.has-error { color: var(--danger); }
   /* A section heading with controls beside it, so the control is not announced
      as part of the heading text. */
   .section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
@@ -236,6 +242,8 @@
     /* Keep the Unban button on screen instead of behind a sideways scroll. */
     .bans-table .minor { display: none; }
     .nav .tab { padding: 7px 9px; }
+    .subnav { gap: 0; }
+    .subnav button { padding: 8px 9px; }
     button, button.link, .nav .tab, .bans-table button { min-height: 44px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -276,10 +284,10 @@
     <nav class="nav" aria-label="Panel sections">
       <button class="tab active" type="button" data-view="dashboard" aria-current="page">Dashboard</button>
       <button class="tab" type="button" data-view="bans">Bans</button>
-      <button class="tab" type="button" data-view="logs">Logs</button>
-      <button class="tab" type="button" data-view="audit">Audit</button>
+      <button class="tab" type="button" data-view="activity">Activity</button>
       <button class="tab" type="button" data-view="settings">Settings</button>
     </nav>
+    <span id="toast" class="toast" role="status"></span>
     <div id="dashboard-view">
       <div class="banner">
         Internal access only. Do not expose this port publicly, through the Cloudflare tunnel or through a
@@ -321,9 +329,15 @@
           <li>Note: clients arriving through the Cloudflare Tunnel never reach OPNsense directly, so this list only blocks traffic that hits your network without the tunnel. The relay itself refuses banned IPs either way.</li>
         </ol>
       </section>
+      <div id="bans-settings"></div>
+      <button class="secondary hidden settings-retry" type="button">Retry unsaved settings</button>
     </div>
-    <div id="logs-view" class="hidden">
-      <section>
+    <div id="activity-view" class="hidden">
+      <nav class="subnav" aria-label="Activity pages">
+        <button type="button" data-go="activity/logs">Relay Logs</button>
+        <button type="button" data-go="activity/audit">Audit Log</button>
+      </nav>
+      <section data-page="logs">
         <div class="section-head">
           <h2>Relay Logs</h2>
           <span class="spacer"></span>
@@ -333,9 +347,7 @@
         <p id="logs-status" role="status"></p>
         <div class="table-scroll" id="logs-list" role="region" aria-label="Relay logs" tabindex="0"></div>
       </section>
-    </div>
-    <div id="audit-view" class="hidden">
-      <section>
+      <section data-page="audit">
         <div class="section-head">
           <h2>Audit Log <span class="chip" id="audit-count">0</span></h2>
           <span class="spacer"></span>
@@ -355,11 +367,22 @@
       <div class="section-head">
         <h2>Settings</h2>
       </div>
-      <span id="toast" class="toast" role="status"></span>
-      <p class="lead">A setting saves when you leave its field or change a switch.</p>
+      <nav class="subnav" aria-label="Settings pages">
+        <button type="button" data-go="settings/general">General</button>
+        <button type="button" data-go="settings/limits">Limits</button>
+        <button type="button" data-go="settings/access">Access</button>
+        <button type="button" data-go="settings/tunnel">Tunnel</button>
+        <button type="button" data-go="settings/account">Account</button>
+      </nav>
+      <p class="lead" id="settings-lead">A setting saves when you leave its field or change a switch.</p>
       <div id="settings"></div>
-      <button class="secondary hidden" id="settings-retry" type="button">Retry unsaved settings</button>
-      <section>
+      <button class="secondary hidden settings-retry" type="button">Retry unsaved settings</button>
+      <section data-page="tunnel">
+        <h2>Tunnel Status</h2>
+        <p class="lead" id="tunnel-status"></p>
+        <p class="help" id="tunnel-status-detail"></p>
+      </section>
+      <section data-page="tunnel">
         <div class="section-head">
           <h2>Cloudflare Connector</h2>
           <span class="chip" id="connector-version"></span>
@@ -374,7 +397,7 @@
         </div>
         <p class="help">The connector is the cloudflared process inside the tunnel container. Updating it restarts the tunnel for a few seconds. Downloads are checked against the SHA-256 digest Cloudflare publishes on GitHub, and the connector picks the new version up on its own, so the panel never needs Docker access.</p>
       </section>
-      <section>
+      <section data-page="account">
         <h2>Administrator Account</h2>
         <p class="lead">Change the username and password for this panel. The change applies immediately and the old password stops working.</p>
         <form id="acct-form">
@@ -446,9 +469,14 @@ function leavePanel(message) {
   defs = [];
   savedValues = {};
   failedSettings.clear();
+  unconfirmedSettings.clear();
   settingSaves.clear();
   $('acct-form').reset();
   $('settings').replaceChildren();
+  $('bans-settings').replaceChildren();
+  $('tunnel-status').textContent = '';
+  $('tunnel-status-detail').textContent = '';
+  markSettingErrors();
   $('bans-list').replaceChildren();
   $('logs-list').replaceChildren();
   $('logs-status').textContent = '';
@@ -642,7 +670,7 @@ function renderStats(s) {
     unreachable: ['dot-err', 'Not running'],
   };
   const [dot, label] = labels[tunnel.state] || ['dot-off', 'Unknown'];
-  const tunnelHtml = '<span class="' + dot + '">&#9679;</span> ' + label;
+  const tunnelHtml = '<span class="' + dot + '">\u25cf</span> ' + label;
   const connectorHtml = tunnel.version ? esc(tunnel.version) : '\u2014';
   const cards = [
     ['Active connections', s.connections],
@@ -677,6 +705,8 @@ function renderStats(s) {
   }
   detail.textContent = parts.join(' \u2014 ');
   detail.classList.toggle('hidden', parts.length === 0);
+  if ($('tunnel-status').innerHTML !== tunnelHtml) $('tunnel-status').innerHTML = tunnelHtml;
+  $('tunnel-status-detail').textContent = detail.textContent;
   pushSample(s.connections);
 }
 
@@ -996,6 +1026,19 @@ function settingIsOn(value) {
 
 const LOG_LEVELS = [['info', 'Info - all messages'], ['error', 'Error - warnings and errors only']];
 
+// Which page shows each group of settings, in display order. A group the panel
+// does not know still appears, on General.
+const SETTINGS_PAGES = [
+  ['general', ['Relay Identity (NIP-11)', 'Data Retention', 'Logging', 'Monitoring']],
+  ['limits', ['Connections', 'Rate Limiting', 'Events & Queries', 'Keepalive']],
+  ['access', ['Private Relay', 'Auto-Ban']],
+  ['tunnel', ['Cloudflare Tunnel']],
+  ['bans', ['Firewall Block List']],
+];
+function settingsPage(group) {
+  return (SETTINGS_PAGES.find(([, groups]) => groups.includes(group)) || ['general'])[0];
+}
+
 async function loadSettings() {
   const data = await api('/api/settings');
   defs = data.defs;
@@ -1003,6 +1046,7 @@ async function loadSettings() {
   // nothing is left pending from the previous render.
   savedValues = Object.assign({}, data.values);
   failedSettings.clear();
+  unconfirmedSettings.clear();
   const groups = {};
   for (const def of data.defs) {
     (groups[def.group] || (groups[def.group] = [])).push(def);
@@ -1010,9 +1054,12 @@ async function loadSettings() {
   // The secret fields are password inputs; inside a form the browser treats
   // them as credentials for autofill purposes instead of warning about them,
   // and Enter cannot accidentally submit (there is no submit button).
-  $('settings').innerHTML = '<form class="settings-form" novalidate>' + Object.entries(groups).map(([group, list]) => `
-    <section>
-      <h2>${esc(group)}</h2>
+  const order = SETTINGS_PAGES.flatMap(([, names]) => names);
+  const rank = (group) => (order.indexOf(group) + order.length + 1) % (order.length + 1);
+  const sorted = Object.entries(groups).sort(([a], [b]) => rank(a) - rank(b));
+  const form = (entries) => '<form class="settings-form" novalidate>' + entries.map(([group, list]) => `
+    <section data-page="${settingsPage(group)}">
+      <h2>${esc(group === 'Firewall Block List' ? 'Block List Settings' : group)}</h2>
       ${list.map((def) => {
         const raw = data.values[def.key] ?? '';
         const type = def.kind === 'int' ? 'number' : (def.secret ? 'password' : 'text');
@@ -1050,7 +1097,10 @@ async function loadSettings() {
           </div>`;
       }).join('')}
     </section>`).join('') + '</form>';
-  $('settings').querySelector('form').addEventListener('submit', (e) => e.preventDefault());
+  $('settings').innerHTML = form(sorted.filter(([group]) => settingsPage(group) !== 'bans'));
+  $('bans-settings').innerHTML = form(sorted.filter(([group]) => settingsPage(group) === 'bans'));
+  for (const el of document.querySelectorAll('.settings-form')) el.addEventListener('submit', (e) => e.preventDefault());
+  showPage();
 
   for (const btn of document.querySelectorAll('[data-toggle]')) {
     btn.addEventListener('click', () => {
@@ -1149,7 +1199,7 @@ async function loadConnector(refresh = false) {
 // has had time to come back.
 function refreshConnectorSoon() {
   setTimeout(() => {
-    if (!$('settings-view').classList.contains('hidden')) loadConnector();
+    if (currentPage() === 'settings/tunnel') loadConnector();
   }, 6000);
 }
 
@@ -1227,7 +1277,7 @@ function renderBanlistUrl() {
     return;
   }
   if (String(savedValues.BANLIST_ENABLED) === '0') {
-    $('banlist-url').textContent = 'The block list is turned off. Turn on Firewall Ban Feed in Settings to use it.';
+    $('banlist-url').textContent = 'The block list is turned off. Turn on Firewall Ban Feed below to use it.';
     return;
   }
   const token = String(savedValues.BANLIST_TOKEN ?? '').trim();
@@ -1313,6 +1363,9 @@ const bansToast = (msg, ok) => toastInto($('bans-toast'), msg, ok);
 
 let savedValues = {};
 const failedSettings = new Set();
+// Sent, but the answer never arrived: the relay may hold either value, so the
+// next save is always sent, even when it matches the last value known here.
+const unconfirmedSettings = new Set();
 const settingSaves = new Map();
 
 function settingValue(def) {
@@ -1337,7 +1390,19 @@ function setFieldError(key, message, retry = true) {
   slot.hidden = !message;
   if (message && retry) failedSettings.add(key);
   else failedSettings.delete(key);
-  $('settings-retry').classList.toggle('hidden', failedSettings.size === 0);
+  markSettingErrors();
+}
+
+// Settings are spread over pages: point at every page holding an unsaved one.
+function markSettingErrors() {
+  const pages = new Set(defs.filter((def) => failedSettings.has(def.key)).map((def) => settingsPage(def.group)));
+  for (const button of document.querySelectorAll('.settings-retry')) button.classList.toggle('hidden', failedSettings.size === 0);
+  for (const button of document.querySelectorAll('[data-go^="settings/"]')) {
+    const bad = pages.has(button.dataset.go.split('/')[1]);
+    button.classList.toggle('has-error', bad);
+    if (bad) button.title = 'Has unsaved settings';
+    else button.removeAttribute('title');
+  }
 }
 
 function renderSettingSource(key, source) {
@@ -1350,6 +1415,7 @@ function renderSettingSource(key, source) {
 
 function applySettingResponse(key, data) {
   savedValues[key] = data.values[key];
+  unconfirmedSettings.delete(key);
   renderSettingSource(key, data.sources[key]);
   if (key === 'BANLIST_TOKEN' || key === 'BANLIST_ENABLED') renderBanlistUrl();
 }
@@ -1398,7 +1464,7 @@ async function saveSetting(def) {
         setFieldError(key, 'Enter a number.');
         continue;
       }
-      if (next.trim() === String(savedValues[key] ?? '').trim()) {
+      if (!unconfirmedSettings.has(key) && next.trim() === String(savedValues[key] ?? '').trim()) {
         setFieldError(key, '');
         continue;
       }
@@ -1412,11 +1478,16 @@ async function saveSetting(def) {
         }
       } catch (error) {
         if (error instanceof AuthError) return;
+        const refused = error.status >= 400 && error.status < 500;
+        if (!refused) unconfirmedSettings.add(key);
         if (state.next === undefined && settingValue(def) === next) {
           // A refused switch goes back to what the relay is doing: left where
           // it was clicked it would show a protection as on when it is off.
-          if (def.bool) showSwitch(key);
-          setFieldError(key, error.fields?.[key] || error.message, !def.bool);
+          const revert = def.bool && refused && !unconfirmedSettings.has(key);
+          if (revert) showSwitch(key);
+          setFieldError(key, refused
+            ? error.fields?.[key] || error.message
+            : 'Could not confirm that this was saved. Retry to be sure. ' + error.message, !revert);
           toast('Setting could not be saved.', false);
         }
       }
@@ -1426,10 +1497,12 @@ async function saveSetting(def) {
   }
 }
 
-$('settings-retry').addEventListener('click', () => {
-  if (!defs.length) { openSettings(); return; }
-  for (const def of defs) if (failedSettings.has(def.key)) saveSetting(def);
-});
+for (const button of document.querySelectorAll('.settings-retry')) {
+  button.addEventListener('click', () => {
+    if (!defs.length) { openSettings(); return; }
+    for (const def of defs) if (failedSettings.has(def.key)) saveSetting(def);
+  });
+}
 
 bindSubmit($('acct-form'), async () => {
   const username = $('acct-user').value.trim();
@@ -1564,49 +1637,88 @@ $('audit-refresh').addEventListener('click', () => loadAudit());
 $('audit-newer').addEventListener('click', () => loadAudit(Math.max(0, auditOffset - AUDIT_PAGE_SIZE)));
 $('audit-older').addEventListener('click', () => loadAudit(auditOffset + AUDIT_PAGE_SIZE));
 
-function showView(name) {
+// ------------------------------------------------------------- navigation
+// The open page lives in the URL hash (#bans, #settings/tunnel), so reload,
+// bookmarks and the browser's back button all work.
+const PAGES = {
+  dashboard: [''],
+  bans: [''],
+  activity: ['logs', 'audit'],
+  settings: ['general', 'limits', 'access', 'tunnel', 'account'],
+};
+
+function currentPage() {
+  const [view, page] = location.hash.slice(1).split('/');
+  if (!Object.hasOwn(PAGES, view)) return 'dashboard';
+  const name = PAGES[view].includes(page) ? page : PAGES[view][0];
+  return name ? view + '/' + name : view;
+}
+
+// Show the sections of the open page; rendering settings calls this again.
+function showPage() {
+  const current = currentPage();
+  const [view, page] = current.split('/');
   for (const tab of document.querySelectorAll('.tab')) {
-    const active = tab.dataset.view === name;
+    const active = tab.dataset.view === view;
     tab.classList.toggle('active', active);
     if (active) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
     $(tab.dataset.view + '-view').classList.toggle('hidden', !active);
   }
-  if (name === 'dashboard') drawHistory();
-  if (name === 'bans') loadBans();
-  if (name === 'logs') loadLogs();
-  if (name === 'audit') loadAudit();
+  for (const button of document.querySelectorAll('[data-go]')) {
+    if (button.dataset.go === current) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  if (page) {
+    for (const section of $(view + '-view').querySelectorAll('[data-page]')) {
+      section.classList.toggle('hidden', section.dataset.page !== page);
+    }
+  }
+  $('settings-lead').classList.toggle('hidden', current === 'settings/account');
 }
 
-// The open page lives in the URL hash, so reload, bookmarks and the browser's
-// back button all work.
-function viewFromHash() {
-  const name = location.hash.slice(1);
-  return [...document.querySelectorAll('.tab')].some((tab) => tab.dataset.view === name) ? name : 'dashboard';
+const PAGE_LOADERS = {
+  dashboard: drawHistory,
+  bans: loadBans,
+  'activity/logs': loadLogs,
+  'activity/audit': () => loadAudit(),
+  'settings/tunnel': () => loadConnector(),
+};
+
+function openPage() {
+  showPage();
+  PAGE_LOADERS[currentPage()]?.();
 }
-for (const tab of document.querySelectorAll('.tab')) {
-  tab.addEventListener('click', () => {
-    if (viewFromHash() === tab.dataset.view) showView(tab.dataset.view);
-    else location.hash = tab.dataset.view;
+
+for (const button of document.querySelectorAll('.tab, [data-go]')) {
+  button.addEventListener('click', () => {
+    const target = button.dataset.go || button.dataset.view;
+    if (location.hash.slice(1) === target) openPage();
+    else location.hash = target;
   });
 }
 window.addEventListener('hashchange', () => {
-  if (!$('panel-view').classList.contains('hidden')) showView(viewFromHash());
+  if ($('panel-view').classList.contains('hidden')) return;
+  openPage();
+  scrollTo(0, 0);
 });
 
 async function openSettings() {
-  const retry = $('settings-retry');
-  retry.classList.add('hidden');
+  const retries = document.querySelectorAll('.settings-retry');
+  for (const retry of retries) retry.classList.add('hidden');
   $('settings').textContent = 'Loading settings…';
-  loadConnector();
+  $('bans-settings').textContent = '';
   try {
     await loadSettings();
-    retry.textContent = 'Retry unsaved settings';
+    for (const retry of retries) retry.textContent = 'Retry unsaved settings';
   } catch (error) {
     if (error instanceof AuthError) return;
     $('settings').textContent = 'Could not load settings. ' + error.message;
-    retry.textContent = 'Retry loading settings';
-    retry.classList.remove('hidden');
+    $('bans-settings').textContent = 'Could not load the block list settings. ' + error.message;
+    for (const retry of retries) {
+      retry.textContent = 'Retry loading settings';
+      retry.classList.remove('hidden');
+    }
   }
 }
 
@@ -1618,7 +1730,7 @@ function enterPanel() {
   auth.replaceChildren();
   $('panel-view').classList.remove('hidden');
   $('logout').classList.remove('hidden');
-  showView(viewFromHash());
+  openPage();
   if (moveFocus) document.querySelector('.tab.active').focus();
   openSettings();
   startStatsStream();

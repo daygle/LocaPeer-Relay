@@ -101,7 +101,7 @@ forwarded address.
 ### Private relay
 
 Private mode is off by default. It uses NIP-42 signed challenges to authenticate
-protocol reads and writes before allowing them. Set these in **Settings → Private
+protocol reads and writes before allowing them. Set these in **Settings → Access → Private
 Relay** or in `relay.env`:
 
 1. Set `PRIVATE_RELAY_URL` to the canonical WebSocket URL used by clients,
@@ -177,8 +177,9 @@ LocaPeer client never sends invalid or malformed messages.
   Tunnel the client address comes from `CF-Connecting-IP` (see
   `TRUST_CF_CONNECTING_IP`); if that is off, every client shares the
   `cloudflared` address, and banning it would cut everyone off.
-- The administrator panel's **Bans** tab lists active bans and can unban an
-  address.
+- The administrator panel's **Bans** tab lists active bans, can unban an
+  address and holds the firewall block list settings. The auto-ban rules are
+  under **Settings → Access**.
 
 ### Firewall block list
 
@@ -228,9 +229,9 @@ What you can do:
 - **Set event retention** - automatically prune events older than N days
   (or keep forever by default).
 - **Rotate the administrator credentials** - change the panel username and
-  password under Settings → Administrator Account; the old password stops
+  password under Settings → Account; the old password stops
   working at once, and any live stats stream opened with it is closed.
-- **Review the audit log** - logins (success and failure), bans, settings
+- **Review the audit log** (under **Activity**, beside the relay logs) - logins (success and failure), bans, settings
   changes, credential changes and connector updates, newest first, 50 per
   page. Only the most recent 1,000 entries are kept.
 
@@ -239,7 +240,7 @@ administrator username and password. The credentials are stored
 (scrypt-hashed with a per-account salt) in the relay database - nothing
 sensitive lives in `.env`. After that, every panel visit requires the login,
 and you can change the username and password at any time under
-**Settings → Administrator Account**. Usernames are 3–64 characters and
+**Settings → Account**. Usernames are 3–64 characters and
 cannot contain a colon. Passwords are 8–200 characters and may contain colons.
 The browser retains the login across reloads in the same tab until you log out
 or close the tab.
@@ -249,10 +250,10 @@ marked beside the field. You can correct it in place or use **Retry unsaved
 settings** after a connection problem. A switch the relay refuses returns to its
 previous position.
 
-Each page has its own address (for example `http://<host>:8080/#settings`), so
+Each page has its own address (for example `http://<host>:8080/#settings/limits`), so
 reload, bookmarks and the browser's back button work.
 
-Open **Logs** for the most recent 100 warnings and errors from the relay
+Open **Activity → Relay Logs** for the most recent 100 warnings and errors from the relay
 process. The panel retains short summaries in memory and clears them on
 restart. For full diagnostics or Cloudflare Tunnel logs, use
 `docker compose --profile tunnel logs relay cloudflared`.
@@ -558,7 +559,7 @@ Cloudflare proxies WebSockets on all plans, so `wss://` works out of the box.
 4. Give cloudflared the token. Two ways:
 
    - **Preferred:** save it in the [administrator panel](#admin-panel)
-     (Settings → Cloudflare Tunnel). The relay writes it to `tunnel.env` in
+     (Settings → Tunnel). The relay writes it to `tunnel.env` in
      the data volume, and the bundled `cloudflared` container re-reads that
      file and restarts the connector within a few seconds - no command
      needed. Restarting the container yourself still works, and is required
@@ -579,8 +580,8 @@ Cloudflare proxies WebSockets on all plans, so `wss://` works out of the box.
 
 Notes:
 
-- The connector can be updated from the panel (**Settings → Cloudflare
-  Connector**). The release is downloaded into the `connector-data` volume
+- The connector can be updated from the panel (**Settings → Tunnel →
+  Cloudflare Connector**). The release is downloaded into the `connector-data` volume
   only after its SHA-256 digest matches the one Cloudflare publishes on GitHub;
   the tunnel container then restarts on it, so no `docker compose` command and
   no Docker access are needed. Updating drops tunnel connections for a few
