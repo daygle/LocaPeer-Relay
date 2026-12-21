@@ -75,7 +75,7 @@ export const SETTING_DEFS: SettingDef[] = [
     group: 'Connections',
     label: 'Trust CF-Connecting-IP',
     bool: true,
-    help: 'Use the client address Cloudflare passes in the CF-Connecting-IP header for the per-IP limits. Only honoured when the connection comes from a loopback or private address (e.g. the cloudflared container), so internet clients cannot spoof it. Without it, all clients behind the tunnel share one address and one set of per-IP limits.',
+    help: 'Use the client address Cloudflare passes in the CF-Connecting-IP header for the per-IP limits. Only honoured when the connection comes from a trusted proxy: an address in Trusted Proxy Addresses, or, while that list is empty, a loopback or private address (e.g. the cloudflared container), so internet clients cannot spoof it. Without it, all clients behind the tunnel share one address and one set of per-IP limits.',
   },
   {
     key: 'RATE_LIMIT_MESSAGES',
@@ -126,7 +126,7 @@ export const SETTING_DEFS: SettingDef[] = [
     group: 'Auto-Ban',
     label: 'Auto-Ban Misbehaving IPs',
     bool: true,
-    help: 'Ban an IP that keeps sending invalid or badly signed events, malformed messages, floods messages until the relay disconnects it, or opens connections too fast. Loopback and private addresses are never banned.',
+    help: 'Ban an IP that keeps sending invalid or badly signed events, malformed messages or broken WebSocket frames, floods messages until the relay disconnects it, or opens connections too fast. Loopback and private addresses are never banned.',
   },
   {
     key: 'AUTOBAN_STRIKES',
@@ -136,7 +136,7 @@ export const SETTING_DEFS: SettingDef[] = [
     max: 100000,
     group: 'Auto-Ban',
     label: 'Strikes Before Ban',
-    help: 'Invalid events, malformed messages and too-fast connections count 1 strike each; a connection closed for message flooding counts 5.',
+    help: 'Invalid events, malformed messages and too-fast connections count 1 strike each; a WebSocket framing violation counts 2; a connection closed for message flooding counts 5.',
   },
   {
     key: 'AUTOBAN_WINDOW_SECONDS',
