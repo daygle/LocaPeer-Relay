@@ -32,9 +32,9 @@ in the [administrator panel](#admin-panel).
 | `MAX_FILTER_ARRAY` | `100` | Max values per filter array (`ids`, `authors`, `kinds`, `#tags`) |
 | `MAX_EVENT_SIZE` | `524288` | Max serialized event size in bytes. LocaPeer sends images and files inline in encrypted DMs (~310 KB per event), so keep this at 512 KB or more |
 | `MAX_CONNECTIONS` | `100` | Global max concurrent connections across all relay processes sharing the same database; extra connections are rejected |
-| `MAX_CONNECTIONS_PER_IP` | `10` | Max concurrent connections from a single IP across all relay processes sharing the database |
+| `MAX_CONNECTIONS_PER_IP` | `25` | Max concurrent connections from a single IP across all relay processes sharing the database |
 | `IP_CONNECT_RATE` | `5` | Max new connections per second from a single IP (token refill rate, shared across processes) |
-| `IP_CONNECT_BURST` | `10` | Max burst of new connections from a single IP before throttling starts (shared across processes) |
+| `IP_CONNECT_BURST` | `25` | Max burst of new connections from a single IP before throttling starts (shared across processes) |
 | `TRUST_CF_CONNECTING_IP` | `1` | Read Cloudflare’s `CF-Connecting-IP` header from a trusted direct peer for per-IP limits and bans. Set to `0` to always use the socket address. |
 | `TRUSTED_PROXY_CIDRS` | *(empty)* | Trusted direct proxy addresses or CIDRs. An empty list trusts loopback and private peers. |
 | `RATE_LIMIT_MESSAGES` | `60` | Max messages per second per connection (token refill rate) |
@@ -47,7 +47,7 @@ in the [administrator panel](#admin-panel).
 | `AUTOBAN_WINDOW_SECONDS` | `300` | Window in which strikes add up |
 | `AUTOBAN_DURATION_MINUTES` | `60` | First ban length; each repeat within 7 days doubles it, up to 7 days |
 | `BANLIST_TOKEN` | *(empty)* | If set, `/api/banlist.txt` requires `?token=<value>` |
-| `WS_PING_INTERVAL_MS` | `30000` | How often the relay sends WebSocket ping frames; clients that do not answer are disconnected. Keeps idle connections alive through intermediaries (e.g. Cloudflare) that drop silent connections |
+| `WS_PING_INTERVAL_MS` | `75000` | How often the relay sends WebSocket ping frames; clients that do not answer are disconnected. Keeps idle connections alive through intermediaries (e.g. Cloudflare) that drop silent connections. Keep it under 100 seconds behind Cloudflare; shorter intervals cost phones more battery |
 | `ADMIN_PORT` | `8080` | Administrator panel HTTP port (internal/LAN access only) |
 | `ADMIN_HOST` | `0.0.0.0` | Address the administrator panel binds to |
 | `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the administrator panel writes the Cloudflare tunnel token for the cloudflared container |
@@ -608,7 +608,7 @@ Notes:
   the connector keeps its current version.
 - Cloudflare closes WebSocket connections that are idle for roughly 100
   seconds. The relay now sends ping frames every `WS_PING_INTERVAL_MS`
-  (default 30s) to keep connections alive through the tunnel.
+  (default 75s) to keep connections alive through the tunnel.
 - If the tunnel is your only public entry point, remove the `ports:` mapping
   from the `relay` service so port 7777 is not exposed on your LAN, and you
   can remove the relay backend from HAProxy.

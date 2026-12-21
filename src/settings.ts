@@ -39,7 +39,7 @@ export const SETTING_DEFS: SettingDef[] = [
   {
     key: 'MAX_CONNECTIONS_PER_IP',
     kind: 'int',
-    default: 10,
+    default: 25,
     min: 1,
     max: 10000,
     group: 'Connections',
@@ -59,7 +59,7 @@ export const SETTING_DEFS: SettingDef[] = [
   {
     key: 'IP_CONNECT_BURST',
     kind: 'int',
-    default: 10,
+    default: 25,
     min: 1,
     max: 100000,
     group: 'Connections',
@@ -220,7 +220,9 @@ export const SETTING_DEFS: SettingDef[] = [
   {
     key: 'WS_PING_INTERVAL_MS',
     kind: 'int',
-    default: 30000,
+    // Below Cloudflare's ~100 s idle cutoff, but no lower than needed: every ping
+    // wakes a phone's radio, and the LocaPeer app itself probes only every 120 s.
+    default: 75000,
     min: 1000,
     max: 3600000,
     group: 'Keepalive',
