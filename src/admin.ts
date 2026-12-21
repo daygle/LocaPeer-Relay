@@ -338,8 +338,9 @@ function closeStatsStreams(): void {
   sseClients.clear();
 }
 
-// Keep SSE connections alive through idle NAT/proxy timeouts and refresh
-// slow-moving metrics (e.g. db size between writes).
+// Keep SSE connections alive through idle NAT/proxy timeouts and refresh what
+// changes without a relay event: tunnel state, expired bans, db size. The panel
+// treats a longer silence than a few of these as a dead connection.
 setInterval(() => {
   for (const res of sseClients) {
     try {
@@ -348,6 +349,7 @@ setInterval(() => {
       // handled on 'close'
     }
   }
+  broadcastStats();
 }, SSE_HEARTBEAT_MS).unref();
 
 export function startAdminServer(): http.Server {
@@ -644,12 +646,13 @@ export function startAdminServer(): http.Server {
           return;
         }
         const patch = values as Record<string, unknown>;
-        auditLog('settings_change', ip, JSON.stringify(redactSettings(patch)));
         const errors = settings.setMany(patch);
         if (Object.keys(errors).length > 0) {
           sendJson(res, 400, { errors });
           return;
         }
+        // Recorded only once applied: a refused value changed nothing.
+        auditLog('settings_change', ip, JSON.stringify(redactSettings(patch)));
         sendJson(res, 200, { values: settings.snapshot(), sources: settings.sourceSnapshot() });
         return;
       }

@@ -595,6 +595,23 @@ test('admin API: audit log redacts secret settings', async (t) => {
   assert.equal(detail.includes('Audit Relay'), true, 'non-secret settings stay readable');
 });
 
+test('admin API: a refused settings change is not recorded as a change', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
+  t.after(() => relay.kill());
+  await setupAdmin(adminPort);
+
+  const refused = await adminFetch(adminPort, '/api/settings', {
+    method: 'PUT',
+    headers: { Authorization: adminAuth(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ values: { MAX_CONNECTIONS: '0' } }),
+  });
+  assert.equal(refused.res.status, 400);
+
+  const audit = await adminFetch(adminPort, '/api/audit', { headers: { Authorization: adminAuth() } });
+  assert.equal(audit.body.entries.some((e) => e.action === 'settings_change'), false);
+});
+
 test('admin API: health endpoint is unauthenticated and reflects live state', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
