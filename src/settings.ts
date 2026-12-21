@@ -105,7 +105,7 @@ export const SETTING_DEFS: SettingDef[] = [
     max: 1000000,
     group: 'Rate Limiting',
     label: 'Events Per Author Per Window',
-    help: 'How many events one author key may publish within the window, counted across every connection, address and relay process sharing this database, so spreading a flood over many IPs does not multiply the allowance. Later events are refused with OK false "rate-limited:". Kind-5 deletions are exempt so an author can always retract events.',
+    help: 'How many events one author key may publish within the window, counted across every connection, address and relay process sharing this database, so spreading a flood over many IPs does not multiply the allowance. Later events are refused with OK false "rate-limited:". Kind-5 deletions are exempt so an author can always retract events. Gift wraps (kinds 1059 and 21059) are signed by a one-time key, so each one counts against the sending address and the recipient instead, each with this same allowance.',
   },
   {
     key: 'AUTHOR_EVENT_WINDOW_SECONDS',
@@ -207,9 +207,9 @@ export const SETTING_DEFS: SettingDef[] = [
   {
     key: 'MAX_EVENT_SIZE',
     kind: 'int',
-    // LocaPeer sends images (up to 150 KB JPEG) and files (up to 100 KB) inline
-    // in NIP-44 encrypted DMs; after Base64, NIP-44 padding and Base64 again a
-    // single image event serializes to ~310 KB, so 64 KB would reject them.
+    // LocaPeer sends images (up to 150 KB JPEG) and files (up to 100 KB) inline,
+    // gift-wrapped (NIP-59): Base64, then two rounds of NIP-44 padding and Base64
+    // make one image event ~430 KB, so 64 KB would reject them.
     default: 524288,
     min: 1024,
     max: 1048576,
@@ -290,7 +290,10 @@ export const SETTING_DEFS: SettingDef[] = [
     help: 'Require an authorized Nostr key for protocol reads and writes. Save the relay URL and keys before enabling.' },
   { key: 'PRIVATE_RELAY_URL', kind: 'string', default: '', format: 'relayUrl',
     group: 'Private Relay', label: 'Canonical WebSocket URL',
-    help: 'The public ws:// or wss:// URL clients use to authenticate, including any path.' },
+    help: 'The public ws:// or wss:// URL clients use to authenticate, including any path. Required for private mode. Recommended for gift-wrap reads too: without it, a proof only has to name the host the client connected to.' },
+  { key: 'GIFT_WRAP_READ_AUTH', kind: 'int', default: 1, min: 0, max: 1, bool: true,
+    group: 'Private Relay', label: 'Gift Wraps Only to Their Recipient',
+    help: 'Serve NIP-59 gift wraps (kinds 1059 and 21059) only to a connection that has authenticated (NIP-42) as the key they are addressed to, so nobody else can see who receives events and when. LocaPeer authenticates automatically.' },
   { key: 'PRIVATE_RELAY_PUBKEYS', kind: 'string', default: '', format: 'pubkeys',
     group: 'Private Relay', label: 'Allowed Nostr Public Keys',
     help: 'Comma- or space-separated 64-character hexadecimal public keys.' },

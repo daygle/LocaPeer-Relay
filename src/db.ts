@@ -522,6 +522,10 @@ export function* iterateEventPages(
         conditions.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`);
         whereParams.push(...filter.kinds);
       }
+      if (filter.excludeKinds?.length) {
+        conditions.push(`kind NOT IN (${filter.excludeKinds.map(() => '?').join(',')})`);
+        whereParams.push(...filter.excludeKinds);
+      }
       if (filter.since != null) {
         conditions.push('created_at >= ?');
         whereParams.push(filter.since);

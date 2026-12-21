@@ -39,7 +39,8 @@ in the [administrator panel](#admin-panel).
 | `TRUSTED_PROXY_CIDRS` | *(empty)* | Trusted direct proxy addresses or CIDRs. An empty list trusts loopback and private peers. |
 | `RATE_LIMIT_MESSAGES` | `60` | Max messages per second per connection (token refill rate) |
 | `RATE_LIMIT_BURST` | `100` | Max burst of messages per connection before throttling starts. A throttled `REQ` prompts a reconnect so the client can retry its subscriptions. The relay counts reaching `max(10, RATE_LIMIT_BURST)` consecutive throttled messages as flooding (5 strikes, see [Auto-ban](#auto-ban)) |
-| `AUTHOR_EVENT_LIMIT` | `1000` | Max events one author key may publish per window, counted across every connection, IP and relay process sharing the database, so spreading a flood over many addresses does not multiply the allowance. Later events get `OK false "rate-limited:"`. Kind-5 deletions are exempt so an author can always retract events |
+| `AUTHOR_EVENT_LIMIT` | `1000` | Max events one author key may publish per window, counted across every connection, IP and relay process sharing the database, so spreading a flood over many addresses does not multiply the allowance. Later events get `OK false "rate-limited:"`. Kind-5 deletions are exempt so an author can always retract events. A gift wrap (kinds 1059 and 21059) is signed by a key made for that one event, so it counts against the sending IP and against its recipient instead, each with this allowance |
+| `GIFT_WRAP_READ_AUTH` | `1` | Serve gift wraps only to a connection that has authenticated (NIP-42) as their recipient. See [Gift wraps](#gift-wraps) |
 | `AUTHOR_EVENT_WINDOW_SECONDS` | `60` | Fixed window over which `AUTHOR_EVENT_LIMIT` is counted |
 | `AUTOBAN_ENABLED` | `1` | Automatically ban misbehaving IPs (see [Auto-ban](#auto-ban)); `0` disables |
 | `AUTOBAN_STRIKES` | `20` | Strikes within the window that trigger a ban |
@@ -114,9 +115,36 @@ Relay** or in `relay.env`:
    support cannot use private mode.
 
 Allowlisted sessions can read matching history and publish valid events. This is
-relay-wide access control. It does not partition history by member, and it does
-not change the admin panel login. Avoid listing a private relay alongside public
-relays if you intend to keep events off public relays.
+relay-wide access control, and it does not change the admin panel login. Gift
+wraps are still served only to their recipient (see below). Avoid listing a
+private relay alongside public relays if you intend to keep events off public
+relays.
+
+### Gift wraps
+
+LocaPeer gift-wraps every event (NIP-59): the relay sees a kind 1059 event (or
+21059 for short-lived signals) signed by a one-time key, with only the
+recipient's `p` tag. With `GIFT_WRAP_READ_AUTH=1`, the default, the relay
+serves those events, stored and live, only to a connection that has proved the
+recipient's key with NIP-42, as NIP-17 recommends. Nobody else can ask the
+relay who receives events, how many or when.
+
+A `REQ` whose filter names a gift-wrap kind and a `#p` key the connection has
+not proved is answered with `CLOSED` `auth-required:` and an `AUTH` challenge.
+LocaPeer answers it with the device's key and sends its subscriptions again.
+Any other filter is served without the gift wraps the connection may not
+read. They are left out of the query itself, so they cannot take a result slot
+or move a history cursor.
+
+A proof must name this relay. Set `PRIVATE_RELAY_URL` to the URL clients use,
+such as `wss://relay.example.com/`, and a proof must name exactly that. Left
+empty, a proof only has to name the host the client connected to: that works
+with no setup, but a client chooses its own `Host` header, so it does not stop
+a proof that another relay collected from being replayed here. Setting the URL
+does not turn on private mode.
+
+Because each wrap has a new author key, the per-author limit counts gift wraps
+against the sending IP and the recipient instead.
 
 ## Auto-ban
 
@@ -589,18 +617,22 @@ Notes:
 | [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event deletion (kind 5) by `e` id and by `a` address for replaceable and addressable events, scoped to the deleting author |
 | [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay information document (`Accept: application/nostr+json`) |
 | [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration timestamp: expired events are rejected at ingestion, never served, and removed by maintenance |
-| [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Authentication when private relay mode is enabled |
+| [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Authentication: for private relay mode, and to read gift wraps addressed to the proved key |
 
 ## LocaPeer event kinds
 
 The relay accepts Nostr event kinds 0–65535 and applies the standard storage
-rules for each kind. LocaPeer uses the kinds below. It encrypts its application
-payloads before publication, so the relay routes them by event metadata.
+rules for each kind. LocaPeer publishes only gift wraps: kind 1059, and kind
+21059 for typing indicators and live-view requests, which the relay forwards
+without storing. Each one carries a single application event, sealed and
+encrypted for one recipient, so the relay sees only the wrap's `p` tag, its
+date (blurred by up to an hour), its size and, on location updates, a NIP-40
+`expiration` tag. The application kinds inside, which the relay never sees,
+are:
 
 | Kind | Name |
 |---|---|
-| 5 | EVENT_DELETION (NIP-09) |
-| 44 | ENCRYPTED_DM |
+| 5 | EVENT_DELETION (NIP-09 layout, delivered gift-wrapped to the contact) |
 | 1040 | HEARTBEAT |
 | 1041 | SOS_ALERT |
 | 1042 | TRACK_REQUEST |
@@ -620,15 +652,22 @@ payloads before publication, so the relay routes them by event metadata.
 | 1056 | SUPERVISED_REGISTER_ACCEPT |
 | 1057 | SUPERVISED_REGISTER_DECLINE |
 | 1058 | TRACKING_ALERT |
-| 1059 | CIRCLE_LEAVE |
 | 1060 | LIVE_VIEW_REQUEST |
 | 1061-1069 | Supervised-mode state changes (invite/response, end, disable, wipe notice, contact add, settings summary) |
 | 1070 | MESSAGE_REACTION |
 | 1071 | CIRCLE_DISBAND |
 | 1072 | SHARING_PAUSED |
+| 1073 | MESSAGE_EDIT |
+| 1074 | MESSAGE_REPLY |
+| 1075 | ENCRYPTED_DM |
+| 1076 | CIRCLE_LEAVE |
+
+LocaPeer releases before gift wrapping published these kinds directly, with
+ENCRYPTED_DM as 44 and CIRCLE_LEAVE as 1059. They cannot exchange events with
+current releases.
 
 Every LocaPeer subscription uses a `#p` tag filter on the recipient's pubkey
-with `kinds` and `since`; the relay supports those filters (plus `ids`,
+with `kinds` (the gift-wrap kinds) and `since`; the relay supports those filters (plus `ids`,
 `authors`, `until` and `limit`, with id/author prefixes). Standard Nostr
 subscriptions return up to 1,000 stored events. Updated LocaPeer clients page
 through the configured catch-up window for messages, location history and
@@ -642,13 +681,15 @@ the next request, or `{}` when the query is exhausted. The cursor is exclusive
 and uses both fields so a page boundary can fall inside a single second. The
 app falls back to a standard `REQ` result with older relays.
 
-The Android composer checks the UTF-8 size of text and its circle envelope
-before sending. If the encrypted event would exceed the default 512 KiB event
-limit, the app keeps the draft so it can be shortened or sent in parts.
+The Android composer limits text to 216 KiB, so its gift wrap stays under the
+default 512 KiB `MAX_EVENT_SIZE`; a longer draft is kept so it can be shortened
+or sent in parts. A 150 KB image, the largest the app sends, wraps to about
+430 KB. Lowering `MAX_EVENT_SIZE` below 512 KiB refuses LocaPeer's largest
+messages.
 
-LocaPeer can open five subscriptions on one connection, including a live filter
-with 34 kinds. Keep `MAX_SUBS` at 5 or higher and `MAX_FILTER_ARRAY` at 34 or
-higher. The default `RATE_LIMIT_BURST` of 100 gives the app room to replay its
+LocaPeer opens a live subscription, a catch-up subscription and a keep-alive
+probe on each connection. The defaults for `MAX_SUBS` and `MAX_FILTER_ARRAY`
+leave plenty of room. The default `RATE_LIMIT_BURST` of 100 gives the app room to replay its
 subscriptions and start sending queued events on reconnect. When a `REQ` is
 throttled, the relay closes the socket with code 1013 so the app can retry all
 active subscriptions. A throttled `CLOSE` still removes its subscription.

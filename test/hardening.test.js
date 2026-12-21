@@ -69,8 +69,9 @@ test('NIP-11 is served for an Accept header listing several types or parameters'
   assert.equal(plain.status, 426);
 });
 
-test('AUTH on a public relay is declined without counting as a malformed message', async (t) => {
-  const relay = await startRelay({ AUTOBAN_STRIKES: '1' });
+test('AUTH on a relay that does not use it is declined without counting as a malformed message', async (t) => {
+  // Neither private mode nor gift-wrap read checks: the relay has no use for AUTH.
+  const relay = await startRelay({ AUTOBAN_STRIKES: '1', GIFT_WRAP_READ_AUTH: '0' });
   t.after(() => relay.kill());
   const headers = { 'CF-Connecting-IP': '203.0.113.62' };
 
