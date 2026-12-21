@@ -626,8 +626,8 @@ rules for each kind. LocaPeer publishes only gift wraps: kind 1059, and kind
 21059 for typing indicators and live-view requests, which the relay forwards
 without storing. Each one carries a single application event, sealed and
 encrypted for one recipient, so the relay sees only the wrap's `p` tag, its
-date (blurred by up to an hour), its size and, on location updates, a NIP-40
-`expiration` tag. The application kinds inside, which the relay never sees,
+date (blurred by up to an hour), its size and a NIP-40 `expiration` tag (7 days
+for location updates, 30 days for messages and control events). The application kinds inside, which the relay never sees,
 are:
 
 | Kind | Name |
