@@ -301,12 +301,24 @@ interface Client {
   // Set once the connection was closed for flooding, so frames still in
   // flight don't add more strikes for the same offence.
   floodClosed: boolean;
+  // The Host header of the WebSocket upgrade: what a NIP-42 proof must name
+  // when no canonical relay URL is configured.
+  host?: string;
   challenge?: string;
+  // Keys this connection proved (NIP-42), and the relay identity they were
+  // proved for (see authScope). A change of that identity voids them.
   auth?: { url: string; keys: Set<string> };
 }
 
 const AUTH_EVENT_KIND = 22242;
 const AUTH_CLOCK_SKEW_SECONDS = 10 * 60;
+// A connection may prove several keys (NIP-42), but outside private mode any key
+// may, so the set is bounded to keep per-connection state small.
+const MAX_AUTH_KEYS_PER_CONNECTION = 16;
+// NIP-59 gift wraps, stored (1059) and ephemeral (21059). Their author is a key
+// made for that one event, so they are rate-limited by sender address and
+// recipient instead, and served only to their recipient.
+const GIFT_WRAP_KINDS: ReadonlySet<number> = new Set([1059, 21059]);
 let cachedAllowedKeys = '';
 let allowedKeys = new Set<string>();
 
@@ -323,14 +335,76 @@ function allowedRelayKeys(): Set<string> {
   return allowedKeys;
 }
 
+function giftWrapReadAuth(): boolean {
+  return settings.getInt('GIFT_WRAP_READ_AUTH') === 1;
+}
+
+// Whether this relay accepts NIP-42 proofs at all.
+function acceptsAuth(): boolean {
+  return isPrivateRelay() || giftWrapReadAuth();
+}
+
+// The relay identity a NIP-42 proof must name: the canonical URL when one is
+// configured (always, in private mode), else the Host this client connected to.
+// The Host fallback lets gift-wrap reads work with no setup, but a client sets
+// its own Host header, so only the canonical URL stops a proof made for another
+// relay from being replayed here.
+function authScope(client: Client): string | undefined {
+  const url = settings.getString('PRIVATE_RELAY_URL');
+  if (url || isPrivateRelay()) return url || undefined;
+  return client.host ? `host:${client.host}` : undefined;
+}
+
+function proofNamesThisRelay(client: Client, scope: string, value: string): boolean {
+  const named = parseRelayUrl(value);
+  if (!named) return false;
+  if (!scope.startsWith('host:')) return named === scope;
+  try {
+    const url = new URL(named);
+    return url.host === new URL(`${url.protocol}//${client.host}`).host;
+  } catch {
+    return false;
+  }
+}
+
+// The keys this connection proved for the relay's current identity.
+function authedKeys(client: Client): Set<string> | undefined {
+  if (!client.auth || client.auth.url !== authScope(client)) return undefined;
+  return client.auth.keys;
+}
+
 function privateRelayAllows(client: Client): boolean {
   if (!isPrivateRelay()) return true;
-  if (!client.auth || client.auth.url !== settings.getString('PRIVATE_RELAY_URL')) return false;
+  const keys = authedKeys(client);
+  if (!keys) return false;
   const allowed = allowedRelayKeys();
-  for (const key of client.auth.keys) {
+  for (const key of keys) {
     if (allowed.has(key)) return true;
   }
   return false;
+}
+
+// Whether [client] may receive [event]: a gift wrap goes only to a connection
+// that proved the key it is addressed to (NIP-17 asks relays to do this), so a
+// stranger cannot collect who receives how much and when.
+function mayDeliver(client: Client, event: NostrEvent): boolean {
+  if (!GIFT_WRAP_KINDS.has(event.kind) || !giftWrapReadAuth()) return true;
+  const keys = authedKeys(client);
+  return keys !== undefined && event.tags.some((tag) => tag[0] === 'p' && keys.has(tag[1]));
+}
+
+// A filter that names a gift-wrap kind and a recipient this connection has not
+// proved. Such a REQ is answered with auth-required so the client authenticates
+// and asks again, rather than getting an empty result. Any other filter is
+// served as usual: mayDeliver checks every event, so it can only return wraps
+// the connection may read.
+function needsAuthToRead(client: Client, filter: Filter): boolean {
+  if (!giftWrapReadAuth()) return false;
+  if (!filter.kinds?.some((kind) => GIFT_WRAP_KINDS.has(kind))) return false;
+  const recipients = filter['#p'];
+  if (!recipients) return false;
+  const keys = authedKeys(client);
+  return !keys || !recipients.every((key) => keys.has(key));
 }
 
 function issueAuthChallenge(client: Client): void {
@@ -340,7 +414,7 @@ function issueAuthChallenge(client: Client): void {
 }
 
 function ensureAuthChallenge(client: Client): void {
-  if (!client.challenge || (client.auth && client.auth.url !== settings.getString('PRIVATE_RELAY_URL'))) {
+  if (!client.challenge || (client.auth && client.auth.url !== authScope(client))) {
     issueAuthChallenge(client);
   }
 }
@@ -360,23 +434,28 @@ function handleAuth(client: Client, raw: unknown): void {
     penalize(client, 'invalid events', STRIKE.invalidEvent);
     return;
   }
-  const relayUrl = settings.getString('PRIVATE_RELAY_URL');
-  if (!client.challenge || !relayUrl ||
+  const scope = authScope(client);
+  if (!client.challenge || !scope ||
       raw.kind !== AUTH_EVENT_KIND || raw.content !== '' ||
       Math.abs(Date.now() / 1000 - raw.created_at) > AUTH_CLOCK_SKEW_SECONDS ||
       raw.tags.filter((tag) => tag[0] === 'challenge').length !== 1 ||
       raw.tags.filter((tag) => tag[0] === 'relay').length !== 1 ||
       !raw.tags.some(([key, value]) => key === 'challenge' && value === client.challenge) ||
-      !raw.tags.some(([key, value]) => key === 'relay' && value !== undefined && parseRelayUrl(value) === relayUrl)) {
+      !raw.tags.some(([key, value]) => key === 'relay' && value !== undefined && proofNamesThisRelay(client, scope, value))) {
     send(client.ws, ['OK', id, false, 'invalid: invalid authentication event']);
     return;
   }
-  // Store allowlisted identities only, bounding session state by the configured list.
-  if (!allowedRelayKeys().has(raw.pubkey)) {
+  // A private relay stores allowlisted identities only, bounding session state
+  // by the configured list; otherwise any key may prove itself, up to a cap.
+  if (isPrivateRelay() && !allowedRelayKeys().has(raw.pubkey)) {
     send(client.ws, ['OK', id, false, 'restricted: public key is not allowed']);
     return;
   }
-  if (client.auth?.url !== relayUrl) client.auth = { url: relayUrl, keys: new Set() };
+  if (client.auth?.url !== scope) client.auth = { url: scope, keys: new Set() };
+  if (!client.auth.keys.has(raw.pubkey) && client.auth.keys.size >= MAX_AUTH_KEYS_PER_CONNECTION) {
+    send(client.ws, ['OK', id, false, 'restricted: too many authenticated keys on this connection']);
+    return;
+  }
   client.auth.keys.add(raw.pubkey);
   send(client.ws, ['OK', id, true, '']);
 }
@@ -522,6 +601,7 @@ function broadcastEvent(event: NostrEvent): void {
       ensureAuthChallenge(client);
       continue;
     }
+    if (!mayDeliver(client, event)) continue;
     for (const sub of client.subs.values()) {
       if (matchesSubscription(event, sub)) {
         serialized ??= JSON.stringify(event);
@@ -532,14 +612,18 @@ function broadcastEvent(event: NostrEvent): void {
 }
 
 // Spend one unit of the author's write allowance. Kind-5 deletions are exempt so
-// an author can always retract events.
-function acquireAuthorWrite(event: NostrEvent): boolean {
+// an author can always retract events. A gift wrap's author is a key made for
+// that one event, so counting it would limit nothing: a wrap spends the sending
+// address's allowance and its recipient's instead, which bounds both a flood
+// from one place and one aimed at one person from many.
+function acquireAuthorWrite(client: Client, event: NostrEvent): boolean {
   if (event.kind === DELETION_KIND) return true;
-  return tryAcquireAuthorWrite(
-    event.pubkey,
-    settings.getInt('AUTHOR_EVENT_LIMIT'),
-    settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS')
-  );
+  const limit = settings.getInt('AUTHOR_EVENT_LIMIT');
+  const window = settings.getInt('AUTHOR_EVENT_WINDOW_SECONDS');
+  if (!GIFT_WRAP_KINDS.has(event.kind)) return tryAcquireAuthorWrite(event.pubkey, limit, window);
+  if (!tryAcquireAuthorWrite(`wrap-ip:${client.ip}`, limit, window)) return false;
+  const recipient = event.tags.find((tag) => tag[0] === 'p')?.[1];
+  return recipient === undefined || tryAcquireAuthorWrite(`wrap-p:${recipient}`, limit, window);
 }
 
 // A database failure (a lock held past the busy timeout, a full disk) is not
@@ -618,7 +702,7 @@ function handleEvent(client: Client, data: unknown[]): void {
   if (ephemeral) {
     let allowed: boolean;
     try {
-      allowed = acquireAuthorWrite(event);
+      allowed = acquireAuthorWrite(client, event);
     } catch (err) {
       refuseOnStorageError(client, event.id, err);
       return;
@@ -634,7 +718,7 @@ function handleEvent(client: Client, data: unknown[]): void {
 
   let saved: SaveResult;
   try {
-    saved = saveEvent(event, () => acquireAuthorWrite(event));
+    saved = saveEvent(event, () => acquireAuthorWrite(client, event));
   } catch (err) {
     refuseOnStorageError(client, event.id, err);
     return;
@@ -754,7 +838,8 @@ async function streamStoredEvents(
           // A CLOSE or replacement could arrive while the buffer was draining.
           if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
           const entry = page.pop()!;
-          if (entry.expiresAt === null || entry.expiresAt > Math.floor(Date.now() / 1000)) {
+          if ((entry.expiresAt === null || entry.expiresAt > Math.floor(Date.now() / 1000)) &&
+              mayDeliver(client, entry.event)) {
             if (!(await sendAndFlush(client.ws, ['EVENT', sub.id, entry.event]))) return;
           }
           if (paginated) before = { created_at: entry.event.created_at, id: entry.event.id };
@@ -820,6 +905,15 @@ function handleReq(client: Client, data: unknown[]): void {
       return;
     }
     filters.push(filter);
+  }
+
+  if (filters.some((filter) => needsAuthToRead(client, filter))) {
+    // CLOSED ends the subscription (NIP-01), so a previous one under this id
+    // goes too. The client answers the challenge and sends the REQ again.
+    handleClose(client, ['CLOSE', subId]);
+    ensureAuthChallenge(client);
+    send(client.ws, ['CLOSED', subId, 'auth-required: authenticate as the recipient to read gift wraps']);
+    return;
   }
 
   // A REQ reusing an id replaces that subscription, so its filters stop counting.
@@ -939,7 +1033,7 @@ function handleMessage(client: Client, raw: string): void {
   const verb = data[0];
   try {
     if (verb === 'AUTH') {
-      if (isPrivateRelay()) return handleAuth(client, data[1]);
+      if (acceptsAuth()) return handleAuth(client, data[1]);
       // NIP-42 is a valid verb even when this relay does not require it (a
       // client may answer a challenge issued before private mode was turned
       // off), so it is declined without counting as a malformed message.
@@ -1008,7 +1102,7 @@ function buildNip11(): object {
     name: settings.getString('RELAY_NAME') || 'LocaPeer Relay',
     description: settings.getString('RELAY_DESCRIPTION') || 'A self-hosted Nostr relay.',
     contact: settings.getString('RELAY_CONTACT') || undefined,
-    supported_nips: isPrivateRelay() ? [1, 9, 11, 40, 42] : [1, 9, 11, 40],
+    supported_nips: acceptsAuth() ? [1, 9, 11, 40, 42] : [1, 9, 11, 40],
     software: 'locapeer-relay',
     version: RELAY_VERSION,
     limitation: {
@@ -1234,6 +1328,7 @@ export function createRelay(port: number): http.Server {
       ws,
       subs: new Map(),
       ip,
+      host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
       streams: 0,
       retainedBytes: 0,
       filterBytes: 0,

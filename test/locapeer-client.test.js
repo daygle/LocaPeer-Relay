@@ -11,21 +11,62 @@ const { randomBytes } = require('node:crypto');
 const { schnorr } = require('@noble/curves/secp256k1.js');
 const { PORT, makeEvent, startRelay, connect, waitFor, wait } = require('./helpers');
 
-// The kinds LocaPeer's catch-up subscriptions ask for (HeartbeatReceiver.kt).
-const HEARTBEAT = 1040;
-const SOS_ALERT = 1041;
-const ENCRYPTED_DM = 44;
+// LocaPeer gift-wraps every event (NIP-59), so these are the only kinds it
+// publishes or asks for (NostrEvent.kt, HeartbeatReceiver.kt).
+const GIFT_WRAP = 1059;
+const EPHEMERAL_GIFT_WRAP = 21059;
 const CLIENT_AUTH = 22242;
+// NostrRelayClient trims the trailing slash from the relay URL it signs.
+const APP_RELAY_URL = `ws://127.0.0.1:${PORT}`;
 // NostrRelayClient.OUTBOX_FLUSH_WINDOW
 const OUTBOX_FLUSH_WINDOW = 16;
 
 const pubkeyOf = (priv) => Buffer.from(schnorr.getPublicKey(priv)).toString('hex');
 
+// A gift wrap as GiftWrap.wrap makes it: signed by a key made for that one
+// event, tagged only with its recipient.
+function giftWrap(recipient, { kind = GIFT_WRAP, content = 'sealed', createdAt } = {}) {
+  return makeEvent({ priv: randomBytes(32), kind, content, tags: [['p', recipient]], createdAt });
+}
+
+// The app's live subscription (HeartbeatReceiver): wraps of both kinds to me.
+function liveFilter(recipient, since) {
+  return { kinds: [GIFT_WRAP, EPHEMERAL_GIFT_WRAP], '#p': [recipient], since };
+}
+
+// Answer the relay's NIP-42 challenge as RelayConnection.authenticate does, and
+// wait for the OK.
+async function authenticate(client, priv, relayUrl = APP_RELAY_URL) {
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'AUTH')), 'no AUTH challenge');
+  const challenge = client.messages.filter((m) => m[0] === 'AUTH').at(-1)[1];
+  const auth = makeEvent({
+    priv,
+    kind: CLIENT_AUTH,
+    content: '',
+    tags: [['relay', relayUrl], ['challenge', challenge]],
+  });
+  client.ws.send(JSON.stringify(['AUTH', auth]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === auth.id)));
+  return client.messages.find((m) => m[0] === 'OK' && m[1] === auth.id);
+}
+
+// Connect, be refused a read of [recipient]'s wraps, and authenticate as them:
+// the sequence the app goes through on every new socket.
+async function connectAs(priv) {
+  const client = await connect();
+  const sinceNow = Math.floor(Date.now() / 1000);
+  client.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(pubkeyOf(priv), sinceNow)]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'lp-live')));
+  const ok = await authenticate(client, priv);
+  assert.equal(ok[2], true, `AUTH refused: ${ok[3]}`);
+  return client;
+}
+
 // NostrFilter as kotlinx.serialization writes it: nulls omitted, an empty
 // HistoryPage as {}.
 function catchUpFilter(recipient, since, before) {
   return {
-    kinds: [HEARTBEAT, SOS_ALERT],
+    kinds: [GIFT_WRAP],
     since,
     limit: 1000,
     '#p': [recipient],
@@ -50,23 +91,23 @@ test('paged catch-up: the app\'s filter pages through history and ends on an emp
   const relay = await startRelay({ RATE_LIMIT_BURST: '1000', RATE_LIMIT_MESSAGES: '1000' });
   t.after(() => relay.kill());
 
-  const recipient = pubkeyOf(randomBytes(32));
-  const sender = randomBytes(32);
+  const recipientPriv = randomBytes(32);
+  const recipient = pubkeyOf(recipientPriv);
   const now = Math.floor(Date.now() / 1000);
   const publisher = await connect();
   t.after(() => publisher.ws.terminate());
   const ids = new Set();
   for (let i = 0; i < 30; i++) {
-    const e = makeEvent({ priv: sender, kind: HEARTBEAT, content: `beat ${i}`, tags: [['p', recipient]], createdAt: now - 100 + i });
+    const e = giftWrap(recipient, { content: `wrap ${i}`, createdAt: now - 100 + i });
     ids.add(e.id);
     publisher.ws.send(JSON.stringify(['EVENT', e]));
   }
-  // Not for this recipient, and not a catch-up kind: never returned.
-  publisher.ws.send(JSON.stringify(['EVENT', makeEvent({ priv: sender, kind: HEARTBEAT, tags: [['p', pubkeyOf(randomBytes(32))]] })]));
-  publisher.ws.send(JSON.stringify(['EVENT', makeEvent({ priv: sender, kind: ENCRYPTED_DM, tags: [['p', recipient]] })]));
+  // Not for this recipient, and an ephemeral wrap that is never stored.
+  publisher.ws.send(JSON.stringify(['EVENT', giftWrap(pubkeyOf(randomBytes(32)))]));
+  publisher.ws.send(JSON.stringify(['EVENT', giftWrap(recipient, { kind: EPHEMERAL_GIFT_WRAP })]));
   assert.ok(await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === 32));
 
-  const client = await connect();
+  const client = await connectAs(recipientPriv);
   t.after(() => client.ws.terminate());
   const since = now - 1000;
   const received = [];
@@ -105,21 +146,149 @@ test('paged catch-up: the app\'s filter pages through history and ends on an emp
 test('a non-paged REQ still gets a plain NIP-01 EOSE the app reads as a legacy relay', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());
-  const recipient = pubkeyOf(randomBytes(32));
-  const client = await connect();
+  const priv = randomBytes(32);
+  const client = await connectAs(priv);
   t.after(() => client.ws.terminate());
-  client.ws.send(JSON.stringify(['REQ', 'lp-hb', { kinds: [HEARTBEAT, ENCRYPTED_DM], '#p': [recipient], since: Math.floor(Date.now() / 1000) }]));
+  client.ws.send(JSON.stringify(['REQ', 'lp-hb', liveFilter(pubkeyOf(priv), Math.floor(Date.now() / 1000))]));
   assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'lp-hb')));
   assert.equal(client.messages.find((m) => m[0] === 'EOSE').length, 2);
 });
 
-test('an inline-media DM of the size LocaPeer sends is accepted', async (t) => {
+test('gift wraps reach only a connection authenticated as their recipient', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const priv = randomBytes(32);
+  const recipient = pubkeyOf(priv);
+  const since = Math.floor(Date.now() / 1000) - 60;
+
+  // The app opens with its live REQ and is told to authenticate, with a challenge.
+  const stranger = await connect();
+  t.after(() => stranger.ws.terminate());
+  stranger.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(recipient, since)]));
+  assert.ok(await waitFor(() => stranger.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'lp-live')));
+  assert.match(stranger.messages.find((m) => m[0] === 'CLOSED')[2], /^auth-required:/);
+  assert.ok(stranger.messages.some((m) => m[0] === 'AUTH'));
+  // Proving another key does not open someone else's wraps.
+  assert.equal((await authenticate(stranger, randomBytes(32)))[2], true);
+  stranger.ws.send(JSON.stringify(['REQ', 'lp-live-2', liveFilter(recipient, since)]));
+  assert.ok(await waitFor(() => stranger.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'lp-live-2')));
+  // Filters that don't name both a wrap kind and the recipient are served,
+  // but return none of the recipient's wraps.
+  stranger.ws.send(JSON.stringify(['REQ', 'all-wraps', { kinds: [GIFT_WRAP, EPHEMERAL_GIFT_WRAP] }]));
+  stranger.ws.send(JSON.stringify(['REQ', 'their-tags', { '#p': [recipient] }]));
+  stranger.ws.send(JSON.stringify(['REQ', 'everything', {}]));
+  assert.ok(await waitFor(() => stranger.messages.some((m) => m[0] === 'EOSE' && m[1] === 'everything')));
+
+  const client = await connectAs(priv);
+  t.after(() => client.ws.terminate());
+  client.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(recipient, since)]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'lp-live')));
+
+  const publisher = await connect();
+  t.after(() => publisher.ws.terminate());
+  const stored = giftWrap(recipient);
+  const ephemeral = giftWrap(recipient, { kind: EPHEMERAL_GIFT_WRAP });
+  const other = giftWrap(pubkeyOf(randomBytes(32)));
+  for (const e of [stored, ephemeral, other]) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  assert.ok(await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === 3));
+
+  // Live: the recipient gets both of theirs.
+  assert.ok(await waitFor(() => client.messages.filter((m) => m[0] === 'EVENT' && m[1] === 'lp-live').length === 2));
+  assert.deepEqual(
+    new Set(client.messages.filter((m) => m[0] === 'EVENT').map((m) => m[2].id)),
+    new Set([stored.id, ephemeral.id]));
+  // Stored: a new query returns the stored one.
+  const { events } = await historyPage(client, 'lp-history-1', catchUpFilter(recipient, since));
+  assert.deepEqual(events.map((e) => e.id), [stored.id]);
+
+  // The stranger's wildcard subscriptions saw none of it, live or stored.
+  await wait(200);
+  stranger.ws.send(JSON.stringify(['REQ', 'everything-again', { '#p': [recipient] }]));
+  assert.ok(await waitFor(() => stranger.messages.some((m) => m[0] === 'EOSE' && m[1] === 'everything-again')));
+  assert.equal(stranger.messages.filter((m) => m[0] === 'EVENT').length, 0);
+});
+
+test('a NIP-42 proof must name the host the client connected to', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const priv = randomBytes(32);
+  const client = await connect();
+  t.after(() => client.ws.terminate());
+  client.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(pubkeyOf(priv), 0)]));
+  const refused = await authenticate(client, priv, 'wss://another-relay.example');
+  assert.equal(refused[2], false);
+  assert.match(refused[3], /^invalid:/);
+  // The same host with a path still names this relay.
+  assert.equal((await authenticate(client, priv, `${APP_RELAY_URL}/`))[2], true);
+});
+
+test('with a canonical URL set, a proof must name that URL', async (t) => {
+  const relay = await startRelay({ PRIVATE_RELAY_URL: 'wss://relay.example/' });
+  t.after(() => relay.kill());
+  const priv = randomBytes(32);
+  const client = await connect();
+  t.after(() => client.ws.terminate());
+  client.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(pubkeyOf(priv), 0)]));
+  // The Host header is the client's to choose, so it proves nothing here.
+  assert.equal((await authenticate(client, priv, APP_RELAY_URL))[2], false);
+  assert.equal((await authenticate(client, priv, 'wss://relay.example'))[2], true);
+});
+
+test('gift-wrap reads can be opened to everyone, and AUTH is then declined', async (t) => {
+  const relay = await startRelay({ GIFT_WRAP_READ_AUTH: '0' });
+  t.after(() => relay.kill());
+  const recipient = pubkeyOf(randomBytes(32));
+  const client = await connect();
+  t.after(() => client.ws.terminate());
+  client.ws.send(JSON.stringify(['REQ', 'lp-live', liveFilter(recipient, 0)]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'EOSE' && m[1] === 'lp-live')));
+  const auth = makeEvent({ kind: CLIENT_AUTH, content: '', tags: [['relay', APP_RELAY_URL], ['challenge', 'x']] });
+  client.ws.send(JSON.stringify(['AUTH', auth]));
+  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === auth.id)));
+  assert.match(client.messages.find((m) => m[0] === 'OK' && m[1] === auth.id)[3], /does not require authentication/);
+});
+
+test('gift wraps spend the sending address\'s and the recipient\'s allowance, not the one-time key\'s', async (t) => {
+  const relay = await startRelay({
+    AUTHOR_EVENT_LIMIT: '3',
+    AUTHOR_EVENT_WINDOW_SECONDS: '3600',
+    TRUST_CF_CONNECTING_IP: '1',
+  });
+  t.after(() => relay.kill());
+  const okFor = async (client, event) => {
+    client.ws.send(JSON.stringify(['EVENT', event]));
+    assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id)));
+    return client.messages.find((m) => m[0] === 'OK' && m[1] === event.id);
+  };
+
+  // One address: a fresh key per wrap does not reset the count.
+  const one = await connect(PORT, { 'cf-connecting-ip': '203.0.113.1' });
+  t.after(() => one.ws.terminate());
+  for (let i = 0; i < 3; i++) assert.equal((await okFor(one, giftWrap(pubkeyOf(randomBytes(32)))))[2], true);
+  const capped = await okFor(one, giftWrap(pubkeyOf(randomBytes(32)), { kind: EPHEMERAL_GIFT_WRAP }));
+  assert.equal(capped[2], false);
+  assert.match(capped[3], /^rate-limited:/);
+
+  // One recipient: spreading the wraps over addresses does not either.
+  const target = pubkeyOf(randomBytes(32));
+  const results = [];
+  for (let i = 0; i < 4; i++) {
+    const c = await connect(PORT, { 'cf-connecting-ip': `203.0.113.${10 + i}` });
+    t.after(() => c.ws.terminate());
+    results.push(await okFor(c, giftWrap(target)));
+  }
+  assert.deepEqual(results.map((r) => r[2]), [true, true, true, false]);
+  assert.match(results[3][3], /^rate-limited:/);
+});
+
+test('an inline-media gift wrap of the size LocaPeer sends is accepted', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());
   const client = await connect();
   t.after(() => client.ws.terminate());
-  // MediaUtils caps an encrypted attachment envelope at roughly 310 KB.
-  const dm = makeEvent({ kind: ENCRYPTED_DM, content: 'A'.repeat(310 * 1024), tags: [['p', pubkeyOf(randomBytes(32))]] });
+  // A 150 KB image wraps to about 430 KB. The largest wrap the app sends
+  // carries a seal padded to 320 KiB: about 437 KB once Base64-encoded.
+  const dm = giftWrap(pubkeyOf(randomBytes(32)), { content: 'A'.repeat(448 * 1024) });
   client.ws.send(JSON.stringify(['EVENT', dm]));
   assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === dm.id)));
   assert.equal(client.messages.find((m) => m[0] === 'OK' && m[1] === dm.id)[2], true);
@@ -146,7 +315,7 @@ test('private relay: the app\'s NIP-42 answer unlocks reads and writes it was re
 
   // onOpen replays subscriptions and flushes the outbox before AUTH completes.
   const since = Math.floor(Date.now() / 1000) - 60;
-  const beat = makeEvent({ priv, kind: HEARTBEAT, tags: [['p', pubkey]] });
+  const beat = giftWrap(pubkey);
   client.ws.send(JSON.stringify(['REQ', 'lp-history-1', catchUpFilter(pubkey, since)]));
   client.ws.send(JSON.stringify(['EVENT', beat]));
   assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'CLOSED' && m[1] === 'lp-history-1')));
@@ -157,15 +326,7 @@ test('private relay: the app\'s NIP-42 answer unlocks reads and writes it was re
   // OutboxAckTracker must treat this as transient so the event stays queued.
   assert.match(refused[3], /^auth-required:/);
 
-  const auth = makeEvent({
-    priv,
-    kind: CLIENT_AUTH,
-    content: '',
-    tags: [['relay', `ws://127.0.0.1:${PORT}`], ['challenge', challenge]],
-  });
-  client.ws.send(JSON.stringify(['AUTH', auth]));
-  assert.ok(await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === auth.id)));
-  assert.equal(client.messages.find((m) => m[0] === 'OK' && m[1] === auth.id)[2], true);
+  assert.equal((await authenticate(client, priv))[2], true);
 
   // After the AUTH OK the app replays its subscriptions and flushes again.
   client.ws.send(JSON.stringify(['EVENT', beat]));
@@ -189,10 +350,8 @@ test('a paced outbox flush is throttled with rate-limited OKs, never disconnecte
   let closed = false;
   client.ws.on('close', () => { closed = true; });
 
-  const priv = randomBytes(32);
   const recipient = pubkeyOf(randomBytes(32));
-  const queue = Array.from({ length: 120 }, (_, i) =>
-    makeEvent({ priv, kind: SOS_ALERT, content: `sos ${i}`, tags: [['p', recipient]] }));
+  const queue = Array.from({ length: 120 }, (_, i) => giftWrap(recipient, { content: `wrap ${i}` }));
   const accepted = new Set();
   const inFlight = new Set();
   let rateLimited = 0;
