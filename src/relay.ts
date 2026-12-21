@@ -396,8 +396,7 @@ function mayDeliver(client: Client, event: NostrEvent): boolean {
 // A filter that names a gift-wrap kind and a recipient this connection has not
 // proved. Such a REQ is answered with auth-required so the client authenticates
 // and asks again, rather than getting an empty result. Any other filter is
-// served as usual: mayDeliver checks every event, so it can only return wraps
-// the connection may read.
+// served without the wraps it may not read (see mayQueryGiftWraps).
 function needsAuthToRead(client: Client, filter: Filter): boolean {
   if (!giftWrapReadAuth()) return false;
   if (!filter.kinds?.some((kind) => GIFT_WRAP_KINDS.has(kind))) return false;
@@ -405,6 +404,17 @@ function needsAuthToRead(client: Client, filter: Filter): boolean {
   if (!recipients) return false;
   const keys = authedKeys(client);
   return !keys || !recipients.every((key) => keys.has(key));
+}
+
+// Whether a filter may match gift wraps: only when every recipient it names
+// is proved. Otherwise the query leaves them out in SQL, so a hidden wrap
+// cannot use a result slot or move a history cursor, which would reveal its
+// id, date and count even though the event itself is never sent.
+function mayQueryGiftWraps(client: Client, filter: Filter): boolean {
+  if (!giftWrapReadAuth()) return true;
+  const recipients = filter['#p'];
+  const keys = authedKeys(client);
+  return recipients !== undefined && keys !== undefined && recipients.every((key) => keys.has(key));
 }
 
 function issueAuthChallenge(client: Client): void {
@@ -514,6 +524,7 @@ function matchesFilter(event: NostrEvent, filter: Filter): boolean {
   if (filter.ids && !matchesHexFilter(event.id, filter.ids)) return false;
   if (filter.authors && !matchesHexFilter(event.pubkey, filter.authors)) return false;
   if (filter.kinds && !filter.kinds.includes(event.kind)) return false;
+  if (filter.excludeKinds?.includes(event.kind)) return false;
   if (filter.since != null && event.created_at < filter.since) return false;
   if (filter.until != null && event.created_at > filter.until) return false;
 
@@ -914,6 +925,9 @@ function handleReq(client: Client, data: unknown[]): void {
     ensureAuthChallenge(client);
     send(client.ws, ['CLOSED', subId, 'auth-required: authenticate as the recipient to read gift wraps']);
     return;
+  }
+  for (const filter of filters) {
+    if (!mayQueryGiftWraps(client, filter)) filter.excludeKinds = [...GIFT_WRAP_KINDS];
   }
 
   // A REQ reusing an id replaces that subscription, so its filters stop counting.

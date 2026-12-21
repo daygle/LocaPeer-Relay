@@ -18,6 +18,9 @@ export interface Filter {
   "#e"?: string[];
   "#p"?: string[];
   locapeer_page?: { before?: HistoryCursor };
+  // Set by the relay, never parsed from a client: kinds this filter must not
+  // match (gift wraps the connection may not read).
+  excludeKinds?: number[];
   [key: string]: unknown;
 }
 

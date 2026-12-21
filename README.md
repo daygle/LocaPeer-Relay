@@ -132,8 +132,9 @@ relay who receives events, how many or when.
 A `REQ` whose filter names a gift-wrap kind and a `#p` key the connection has
 not proved is answered with `CLOSED` `auth-required:` and an `AUTH` challenge.
 LocaPeer answers it with the device's key and sends its subscriptions again.
-Any other filter is served as usual, but never returns a gift wrap the
-connection may not read.
+Any other filter is served without the gift wraps the connection may not
+read. They are left out of the query itself, so they cannot take a result slot
+or move a history cursor.
 
 A proof must name this relay. Set `PRIVATE_RELAY_URL` to the URL clients use,
 such as `wss://relay.example.com/`, and a proof must name exactly that. Left

@@ -208,6 +208,35 @@ test('gift wraps reach only a connection authenticated as their recipient', asyn
   assert.equal(stranger.messages.filter((m) => m[0] === 'EVENT').length, 0);
 });
 
+test('hidden gift wraps leave no trace in a stranger\'s results or history cursor', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.kill());
+  const recipient = pubkeyOf(randomBytes(32));
+  const now = Math.floor(Date.now() / 1000);
+  const publisher = await connect();
+  t.after(() => publisher.ws.terminate());
+  // An ordinary event to the same key, older than the wraps.
+  const plain = makeEvent({ tags: [['p', recipient]], createdAt: now - 50 });
+  const wraps = [giftWrap(recipient, { createdAt: now - 10 }), giftWrap(recipient, { createdAt: now - 5 })];
+  for (const e of [plain, ...wraps]) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  assert.ok(await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === 3));
+
+  const stranger = await connect();
+  t.after(() => stranger.ws.terminate());
+  // No kinds, so no auth-required: the wraps must still not count.
+  const paged = await historyPage(stranger, 'peek', { '#p': [recipient], since: 0, limit: 1, locapeer_page: {} });
+  assert.deepEqual(paged.events.map((e) => e.id), [plain.id]);
+  assert.deepEqual(paged.page.before, { created_at: plain.created_at, id: plain.id });
+  const next = await historyPage(stranger, 'peek-2', { '#p': [recipient], since: 0, limit: 1, locapeer_page: { before: paged.page.before } });
+  assert.deepEqual(next.events, []);
+  assert.deepEqual(next.page, {});
+  // A plain limit is filled by readable events only.
+  const start = stranger.messages.length;
+  stranger.ws.send(JSON.stringify(['REQ', 'newest', { '#p': [recipient], limit: 1 }]));
+  assert.ok(await waitFor(() => stranger.messages.slice(start).some((m) => m[0] === 'EOSE' && m[1] === 'newest')));
+  assert.deepEqual(stranger.messages.slice(start).filter((m) => m[0] === 'EVENT').map((m) => m[2].id), [plain.id]);
+});
+
 test('a NIP-42 proof must name the host the client connected to', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.kill());
