@@ -304,6 +304,11 @@
         </div>
         <canvas id="history" role="img" aria-label="Connections Over Time"></canvas>
       </section>
+      <section>
+        <h2>Connections by IP <span class="chip" id="per-ip-count"></span></h2>
+        <div class="table-scroll" id="per-ip-list" role="region" aria-label="Connections by IP table" tabindex="0"></div>
+        <p class="help" id="per-ip-note"></p>
+      </section>
     </div>
     <div id="bans-view" class="hidden">
       <section>
@@ -492,6 +497,8 @@ function leavePanel(message) {
   $('banlist-copy').hidden = true;
   $('stats').replaceChildren();
   $('history-current').textContent = '';
+  perIp = null;
+  renderPerIp();
   $('history').width = $('history').width; // clear the previous session's drawing
   connectorState = null;
   $('connector-version').textContent = '';
@@ -707,7 +714,30 @@ function renderStats(s) {
   detail.classList.toggle('hidden', parts.length === 0);
   if ($('tunnel-status').innerHTML !== tunnelHtml) $('tunnel-status').innerHTML = tunnelHtml;
   $('tunnel-status-detail').textContent = detail.textContent;
+  perIp = s.connectionsPerIp || {};
+  renderPerIp();
   pushSample(s.connections);
+}
+
+// Busiest addresses first. Capped, because a public relay can have thousands
+// and the table is redrawn as connections come and go.
+const PER_IP_ROWS = 50;
+let perIp = null; // null until the first stats frame
+let perIpHtml = '';
+function renderPerIp() {
+  const rows = Object.entries(perIp || {}).sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
+  const limit = Number(savedValues.MAX_CONNECTIONS_PER_IP) || 0;
+  const html = !perIp ? '' : !rows.length ? '<p class="empty">No clients are connected.</p>' : `
+    <table class="bans-table">
+      <thead><tr><th scope="col">IP</th><th scope="col">Connections</th></tr></thead>
+      <tbody>${rows.slice(0, PER_IP_ROWS).map(([ip, n]) => `
+        <tr><td class="ip">${esc(ip)}</td><td>${esc(n)}${limit ? ' of ' + limit : ''}${limit && n >= limit ? ' <span class="dot-err">at limit</span>' : ''}</td></tr>`).join('')}
+      </tbody>
+    </table>`;
+  if (html !== perIpHtml) $('per-ip-list').innerHTML = perIpHtml = html;
+  $('per-ip-count').textContent = perIp ? rows.length.toLocaleString() : '';
+  $('per-ip-note').textContent = rows.length > PER_IP_ROWS
+    ? `Showing the ${PER_IP_ROWS} busiest of ${rows.length.toLocaleString()} addresses.` : '';
 }
 
 // Coarse elapsed time for a timestamp the connector reported (epoch ms).
@@ -1131,6 +1161,7 @@ async function loadSettings() {
   // The ban list URL embeds a settings field, so refresh it once the settings
   // exist: opening Bans first used to render the URL without its token.
   renderBanlistUrl();
+  renderPerIp();
 }
 
 // ---------------------------------------------------- cloudflared connector
@@ -1416,6 +1447,7 @@ function renderSettingSource(key, source) {
 function applySettingResponse(key, data) {
   savedValues[key] = data.values[key];
   unconfirmedSettings.delete(key);
+  if (key === 'MAX_CONNECTIONS_PER_IP') renderPerIp();
   renderSettingSource(key, data.sources[key]);
   if (key === 'BANLIST_TOKEN' || key === 'BANLIST_ENABLED') renderBanlistUrl();
 }
