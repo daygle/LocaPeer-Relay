@@ -2,8 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const WebSocket = require('ws');
 
-const { makeEvent, startRelay, connect, wait, waitFor } = require('./helpers');
+const { PORT, makeEvent, startRelay, connect, wait, waitFor } = require('./helpers');
 const { nextAdminPort, adminAuth, setupAdmin } = require('./admin-helpers');
 
 test('a paused client cannot make the relay buffer a large REQ result set', async (t) => {
@@ -16,11 +17,13 @@ test('a paused client cannot make the relay buffer a large REQ result set', asyn
   t.after(() => relay.kill());
   await setupAdmin(adminPort);
 
-  async function sendBufferBytes() {
+  async function heldBytes() {
     const res = await fetch(`http://127.0.0.1:${adminPort}/metrics`);
-    const match = /^relay_ws_send_buffer_bytes (\d+)$/m.exec(await res.text());
-    assert.ok(match, 'expected the send-buffer metric on /metrics');
-    return parseInt(match[1], 10);
+    const text = await res.text();
+    const buffered = /^relay_ws_send_buffer_bytes (\d+)$/m.exec(text);
+    const retained = /^relay_req_retained_bytes (\d+)$/m.exec(text);
+    assert.ok(buffered && retained, 'expected the send-buffer and retained metrics on /metrics');
+    return { buffered: parseInt(buffered[1], 10), retained: parseInt(retained[1], 10) };
   }
 
   // LocaPeer stores images and files inline, so a catch-up result set is large:
@@ -46,13 +49,15 @@ test('a paused client cannot make the relay buffer a large REQ result set', asyn
   slow.ws.send(JSON.stringify(['REQ', 'slow', { kinds: [1040], limit: 1000 }]));
 
   let peak = 0;
+  let held;
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    peak = Math.max(peak, await sendBufferBytes());
+    held = await heldBytes();
+    peak = Math.max(peak, held.buffered);
     await wait(50);
   }
   const queued = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0);
-  assert.ok(peak > 0, 'expected the relay to report queued bytes for a paused client');
+  assert.ok(held.retained > 0, 'expected the paused client to leave its stream waiting');
   assert.ok(
     peak < queued / 4,
     `expected backpressure to hold the send buffer far below the ${queued}-byte result set, saw ${peak}`
@@ -260,3 +265,117 @@ test('a mixed-size filter cannot fetch a page of huge events after a page of sma
   publisher.ws.close();
 });
 
+
+test('stored events wait for the client to answer a ping, however many subscriptions it has', async (t) => {
+  const relay = await startRelay({ RATE_LIMIT_MESSAGES: '100000', RATE_LIMIT_BURST: '100000' });
+  t.after(() => relay.kill());
+
+  // Events the size of a LocaPeer image message.
+  const publisher = await connect();
+  const body = 'x'.repeat(430 * 1024);
+  const events = Array.from({ length: 6 }, (_, i) => makeEvent({ kind: 1040, content: `${i}:${body}` }));
+  for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  assert.ok(
+    await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === events.length, 20000),
+    'expected every event to be stored'
+  );
+  publisher.ws.close();
+
+  // This client reads everything but answers pings only when told to, as if
+  // they were still queued behind data on a slow link.
+  const messages = [];
+  const pings = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, { autoPong: false });
+  ws.on('message', (buf) => messages.push(JSON.parse(buf.toString())));
+  ws.on('ping', (data) => pings.push(data));
+  await new Promise((resolve, reject) => ws.on('open', resolve).on('error', reject));
+  const received = () => messages.filter((m) => m[0] === 'EVENT').length;
+
+  const subs = Array.from({ length: 8 }, (_, i) => `turn-${i}`);
+  for (const id of subs) ws.send(JSON.stringify(['REQ', id, { kinds: [1040], limit: 1000 }]));
+
+  // One event is already past the limit, so the relay must stop there: every
+  // unread byte delays the keepalive's ping, and too many get the client dropped.
+  assert.ok(await waitFor(() => received() > 0 && pings.length > 0), 'expected an event and then a ping');
+  await wait(500);
+  assert.equal(received(), 1, 'expected the relay to wait for the pong before sending more');
+
+  // Answering lets exactly the next one through.
+  ws.pong(pings.at(-1));
+  assert.ok(await waitFor(() => received() === 2), 'expected the pong to release the next event');
+  await wait(200);
+  assert.equal(received(), 2);
+
+  // A subscription closed while it waits must pass its turn on, and a pong that
+  // lost its number must not stall the stream.
+  ws.send(JSON.stringify(['CLOSE', subs[3]]));
+  await wait(200);
+  ws.on('ping', () => ws.pong());
+  ws.pong();
+  const open = subs.filter((id) => id !== subs[3]);
+  assert.ok(
+    await waitFor(() => open.every((id) => messages.some((m) => m[0] === 'EOSE' && m[1] === id)), 20000),
+    'expected every open subscription to finish'
+  );
+  const expected = events.map((e) => e.id).sort();
+  for (const id of open) {
+    const got = messages.filter((m) => m[0] === 'EVENT' && m[1] === id).map((m) => m[2].id).sort();
+    assert.deepEqual(got, expected, `expected ${id} to receive every event once`);
+  }
+  ws.close();
+});
+
+test('replacing a subscription that waits for a pong releases the events it held', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+  });
+  t.after(() => relay.kill());
+
+  const publisher = await connect();
+  const body = 'x'.repeat(430 * 1024);
+  const events = Array.from({ length: 6 }, (_, i) => makeEvent({ kind: 1040, content: `${i}:${body}` }));
+  for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  assert.ok(
+    await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === events.length, 20000),
+    'expected every event to be stored'
+  );
+  publisher.ws.close();
+
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, { autoPong: false });
+  const messages = [];
+  let lastPing;
+  ws.on('message', (buf) => messages.push(JSON.parse(buf.toString())));
+  ws.on('ping', (data) => (lastPing = data));
+  await new Promise((resolve, reject) => ws.on('open', resolve).on('error', reject));
+  const req = (id) => ws.send(JSON.stringify(['REQ', id, { kinds: [1040], limit: 1000 }]));
+  const retainedBytes = async () => {
+    const text = await (await fetch(`http://127.0.0.1:${adminPort}/metrics`)).text();
+    return parseInt(/^relay_req_retained_bytes (\d+)$/m.exec(text)[1], 10);
+  };
+
+  // The first event uses up what may be sent without a pong; everything after it
+  // waits. Each REQ below fetches a page, and the one it replaces must drop its own.
+  req('same');
+  assert.ok(await waitFor(() => lastPing !== undefined), 'expected a ping after the first event');
+  for (let i = 0; i < 60; i++) req('same');
+  req('closed');
+  ws.send(JSON.stringify(['CLOSE', 'closed']));
+  await wait(1000);
+  const retained = await retainedBytes();
+  // One live stream may hold a page of up to 2 MB; 60 abandoned ones held 25 MB.
+  assert.ok(retained > 0, 'expected the live subscription to hold its page');
+  assert.ok(retained < 4 * 1024 * 1024, `expected only the live subscription's page, saw ${retained} bytes`);
+
+  // The live subscription still gets everything once the client answers.
+  const from = messages.length;
+  ws.on('ping', (data) => ws.pong(data));
+  ws.pong(lastPing);
+  assert.ok(await waitFor(() => messages.some((m) => m[0] === 'EOSE' && m[1] === 'same'), 10000), 'expected the last REQ to finish');
+  const got = messages.slice(from).filter((m) => m[0] === 'EVENT' && m[1] === 'same').map((m) => m[2].id);
+  assert.deepEqual(got.sort(), events.map((e) => e.id).sort());
+  assert.equal(await retainedBytes(), 0, 'expected nothing left once every stream ended');
+  ws.close();
+});

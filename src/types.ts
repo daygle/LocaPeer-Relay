@@ -34,4 +34,6 @@ export interface Subscription {
   filters: Filter[];
   // Serialized size of `filters`, counted against the connection's budget.
   bytes: number;
+  // Set while this subscription's stream waits to send: ends that wait.
+  cancelWait?: () => void;
 }

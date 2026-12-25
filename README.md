@@ -328,7 +328,9 @@ to disable the endpoint. It returns the following gauges and counters.
   mark means a client is not reading
 - `relay_req_retained_bytes` - bytes of stored events held in
   fetched-but-unsent REQ pages, summed across every relay process; bounded per
-  connection and split between its paused subscriptions
+  connection and split between its paused subscriptions. A client that stops
+  reading during a catch-up shows up here, because the relay waits for it to
+  answer a ping after every 256 KB or so of stored events
 - `relay_tunnel_configured` - 1 when a tunnel token is saved
 - `relay_tunnel_connected` - 1 only while the connector's readiness endpoint
   reports the tunnel connected; a saved token is not enough
