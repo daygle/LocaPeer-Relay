@@ -49,9 +49,10 @@ LocaPeer Relay is a self-hostable NIP-01 Nostr relay with no encryption of
 its own. It offers two access controls through NIP-42:
 
 - **Gift wraps are protected by default.** With `GIFT_WRAP_READ_AUTH=1` (the
-  default), NIP-59 gift wraps (kinds 1059 and 21059) are stored and served,
-  including live delivery, only to a connection that has proved the
-  recipient's key with NIP-42. Other queries leave them out. Set it to `0`
+  default), NIP-59 gift wraps (kinds 1059 and 21059) are served, including
+  live delivery, only to a connection that has proved the recipient's key
+  with NIP-42. Other queries leave them out. This restricts reading only:
+  outside private relay mode, anyone can publish a gift wrap. Set it to `0`
   only if you want anyone to read gift wraps.
 - **Private relay mode is optional.** With `PRIVATE_RELAY_ENABLED=1`, only
   connections that prove an allowlisted key with NIP-42 may read or write.

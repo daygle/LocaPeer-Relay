@@ -774,31 +774,13 @@ function waitForSendBuffer(ws: WebSocket): Promise<boolean> {
 
 // Send one frame and resolve when ws has flushed it to the socket, so the
 // caller can apply backpressure between frames instead of queueing them all.
-// The socket write callback can wait forever when the peer stops reading, so
-// apply the same drain timeout as the pre-send check and drop the client.
 function sendAndFlush(ws: WebSocket, msg: unknown[]): Promise<boolean> {
   return new Promise((resolve) => {
     if (ws.readyState !== WebSocket.OPEN) return resolve(false);
-    let settled = false;
-    const finish = (ok: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(ok);
-    };
-    const timer = setTimeout(() => {
-      try {
-        ws.terminate();
-      } catch {
-        // The close handler still runs if termination fails.
-      }
-      finish(false);
-    }, SEND_DRAIN_TIMEOUT_MS);
-    timer.unref();
     try {
-      ws.send(JSON.stringify(msg), (err) => finish(!err));
+      ws.send(JSON.stringify(msg), (err) => resolve(!err));
     } catch {
-      finish(false);
+      resolve(false);
     }
   });
 }
