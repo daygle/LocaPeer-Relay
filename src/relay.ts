@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import http, { IncomingMessage } from 'http';
+import type { Socket } from 'net';
 import { Duplex } from 'stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomBytes, randomUUID } from 'crypto';
@@ -42,6 +43,12 @@ const SEND_DRAIN_POLL_MS = 25;
 // client that is still reading gets dropped. Waiting for the pong bounds the
 // unread bytes wherever they queue. Costs one round trip per this many bytes.
 const STREAM_ACK_BYTES = 256 * 1024;
+// A ping is answered only once everything sent before it has been read, and one
+// large event can take a very slow link longer than the ping interval. So the
+// keepalive allows the time those bytes need at this rate, up to a limit, before
+// it takes silence to mean the client is gone.
+const KEEPALIVE_MIN_BYTES_PER_SECOND = 2 * 1024;
+const KEEPALIVE_MAX_PATIENCE_MS = 10 * 60 * 1000;
 // Last-resort cap for frames outside a REQ stream (broadcast, notices): a
 // connection queued past this is a dead reader, not a slow one.
 const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -287,6 +294,8 @@ function runMaintenance(): void {
 
 interface Client {
   ws: WebSocket;
+  // The TCP socket under ws: its bytesWritten counts everything sent or queued.
+  socket: Socket;
   subs: Map<string, Subscription>;
   // Streams currently delivering a stored result set on this connection, and
   // the bytes they hold in fetched-but-unsent pages (bounded by
@@ -304,6 +313,13 @@ interface Client {
   // Pings are numbered, and a pong echoes the number (RFC 6455).
   pingSeq: number;
   pongSeq: number;
+  // Pings not answered yet with the socket's bytesWritten at each, and that
+  // count for the last one that was: the difference is what a client may still
+  // have to read before it can answer.
+  pendingPings: Array<{ seq: number; bytes: number }>;
+  readBytes: number;
+  // When the keepalive may give up on its last ping.
+  patientUntil: number;
   // Serialized size of the filters held in subs (see SUB_FILTER_BYTES_PER_CONNECTION).
   filterBytes: number;
   ip: string;
@@ -814,7 +830,19 @@ function streamPageBudget(client: Client): number {
 function sendPing(client: Client): number {
   client.pingSeq += 1;
   client.ws.ping(String(client.pingSeq));
+  client.pendingPings.push({ seq: client.pingSeq, bytes: client.socket.bytesWritten });
   return client.pingSeq;
+}
+
+function handlePong(client: Client, data: string): void {
+  client.alive = true;
+  // A pong without a number (from an intermediary that rewrites it) counts as
+  // an answer to every ping so far, so it cannot stall a stream.
+  const seq = Number(data);
+  client.pongSeq = seq > 0 ? Math.max(client.pongSeq, seq) : client.pingSeq;
+  while (client.pendingPings.length && client.pendingPings[0].seq <= client.pongSeq) {
+    client.readBytes = client.pendingPings.shift()!.bytes;
+  }
 }
 
 // Resolve true once the client has answered the given ping, or false when the
@@ -1284,14 +1312,15 @@ export function createRelay(port: number): http.Server {
   heartbeat.unref();
 
   // WebSocket-level keepalive: ping every client, and terminate any that did
-  // not answer the previous ping (gone or wedged). terminate() fires the
-  // 'close' handler, which releases the connection lease and cleans up. The
-  // interval is re-read from settings on every round, so admin panel changes
-  // apply without a restart.
+  // not answer the previous ping (gone or wedged) once it had time to read what
+  // was sent before it. terminate() fires the 'close' handler, which releases
+  // the connection lease and cleans up. The interval is re-read from settings on
+  // every round, so admin panel changes apply without a restart.
   function pingRound(): void {
     for (const client of clients) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
       if (!client.alive) {
+        if (Date.now() < client.patientUntil) continue;
         try {
           client.ws.terminate();
         } catch (err) {
@@ -1301,6 +1330,9 @@ export function createRelay(port: number): http.Server {
       }
       client.alive = false;
       try {
+        const unread = client.socket.bytesWritten - client.readBytes;
+        client.patientUntil = Date.now() +
+          Math.min(KEEPALIVE_MAX_PATIENCE_MS, (unread / KEEPALIVE_MIN_BYTES_PER_SECOND) * 1000);
         sendPing(client);
       } catch (err) {
         error('[!] keepalive ping error:', err);
@@ -1423,6 +1455,7 @@ export function createRelay(port: number): http.Server {
 
     const client: Client = {
       ws,
+      socket: req.socket,
       subs: new Map(),
       ip,
       host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
@@ -1433,6 +1466,9 @@ export function createRelay(port: number): http.Server {
       acked: Promise.resolve(true),
       pingSeq: 0,
       pongSeq: 0,
+      pendingPings: [],
+      readBytes: 0,
+      patientUntil: 0,
       filterBytes: 0,
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
@@ -1452,13 +1488,7 @@ export function createRelay(port: number): http.Server {
       handleMessage(client, buf.toString());
     });
 
-    ws.on('pong', (data) => {
-      client.alive = true;
-      // A pong without a number (from an intermediary that rewrites it) counts
-      // as an answer to every ping so far, so it cannot stall a stream.
-      const seq = Number(data.toString());
-      client.pongSeq = seq > 0 ? Math.max(client.pongSeq, seq) : client.pingSeq;
-    });
+    ws.on('pong', (data) => handlePong(client, data.toString()));
 
     ws.on('close', () => {
       cleanupClient(client, leaseToken);
