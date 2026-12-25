@@ -891,8 +891,14 @@ const recordProcessStatsTx = db.transaction((processId: string, sendBytes: numbe
   processStatsPrune.run(now - PROCESS_STATS_STALE_MS);
 });
 
+// Skipped while another connection holds the write lock: waiting for it would
+// stall every client for the busy timeout, and the next second's run catches up.
 export function recordProcessStats(processId: string, sendBytes: number, reqBytes: number): void {
-  recordProcessStatsTx(processId, sendBytes, reqBytes, Date.now());
+  try {
+    withoutBusyWait(() => recordProcessStatsTx(processId, sendBytes, reqBytes, Date.now()));
+  } catch (err) {
+    if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err;
+  }
 }
 
 // Buffer totals published by the other relay processes sharing the database.
@@ -1068,18 +1074,24 @@ export function getDbSpaceStats(): DbSpaceStats {
   return { pageSize, pageCount, freePages, freeBytes: freePages * pageSize };
 }
 
+// Run a statement that fails at once when the database is locked, instead of
+// blocking the event loop for the connection's busy timeout.
+function withoutBusyWait<T>(run: () => T): T {
+  const busyTimeout = db.pragma('busy_timeout', { simple: true }) as number;
+  db.pragma('busy_timeout = 0');
+  try {
+    return run();
+  } finally {
+    db.pragma(`busy_timeout = ${busyTimeout}`);
+  }
+}
+
 // Fold the write-ahead log back into the database file and truncate it, so
 // space freed by a prune shows up on disk instead of sitting in the WAL.
 // TRUNCATE waits for readers, so fail fast rather than stalling the event loop
 // for the connection's busy timeout; the next maintenance run retries.
 export function checkpointWal(): void {
-  const busyTimeout = db.pragma('busy_timeout', { simple: true }) as number;
-  db.pragma('busy_timeout = 0');
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-  } finally {
-    db.pragma(`busy_timeout = ${busyTimeout}`);
-  }
+  withoutBusyWait(() => db.pragma('wal_checkpoint(TRUNCATE)'));
 }
 
 // Free at most `maxPages` pages, returning how many went and how many are
@@ -1095,13 +1107,7 @@ export function reclaimFreePages(maxPages: number): { reclaimedPages: number; re
   }
   // Another relay process can hold the database; fail fast and retry on the
   // next maintenance run instead of stalling the event loop on a busy lock.
-  const busyTimeout = db.pragma('busy_timeout', { simple: true }) as number;
-  db.pragma('busy_timeout = 0');
-  try {
-    db.pragma(`incremental_vacuum(${Math.min(maxPages, freeBefore)})`);
-  } finally {
-    db.pragma(`busy_timeout = ${busyTimeout}`);
-  }
+  withoutBusyWait(() => db.pragma(`incremental_vacuum(${Math.min(maxPages, freeBefore)})`));
   const freeAfter = db.pragma('freelist_count', { simple: true }) as number;
   const pageSize = db.pragma('page_size', { simple: true }) as number;
   const reclaimedPages = Math.max(0, freeBefore - freeAfter);

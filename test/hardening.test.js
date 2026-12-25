@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { PORT, makeEvent, startRelay, connect, wait, waitFor } = require('./helpers');
+const { PORT, makeEvent, startRelay, connect, connectUntilWelcome, wait, waitFor } = require('./helpers');
 const { nextAdminPort, adminFetch, adminAuth, setupAdmin, ADMIN_USER } = require('./admin-helpers');
 
 // Send a WebSocket upgrade and reset the TCP connection as soon as the relay
@@ -320,12 +320,17 @@ test('an EVENT the database cannot store is answered with OK false "error:"', as
     await relay.kill();
     for (const suffix of ['', '-wal', '-shm']) fs.rmSync(relay.dbPath + suffix, { force: true });
   });
-  const client = await connect();
+  // Welcomed, so the relay has finished the writes that admit a connection:
+  // locked out of those, it refuses the client instead.
+  const client = await connectUntilWelcome(PORT);
 
   // Hold the write lock past the relay's 5 s busy timeout.
   const Database = require('better-sqlite3');
   const blocker = new Database(relay.dbPath);
   blocker.exec('BEGIN IMMEDIATE');
+  // Let the relay's once-a-second stats write come due first. It must give up at
+  // once: waiting for the lock too would double the wait for this answer.
+  await wait(1200);
   const event = makeEvent({ content: 'while locked' });
   client.ws.send(JSON.stringify(['EVENT', event]));
   const answered = await waitFor(() => client.messages.some((m) => m[0] === 'OK' && m[1] === event.id), 9000);

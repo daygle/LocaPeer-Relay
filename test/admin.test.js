@@ -248,6 +248,61 @@ test('admin API: rotating the credentials closes open stats streams', async (t) 
   await fresh.cancel().catch(() => {});
 });
 
+test('admin API: rotating the credentials in one relay process closes the streams of another', async (t) => {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  const dbPath = path.join(TMP_DIR, `rotate-stream-${process.pid}-${Date.now()}.db`);
+  const adminA = nextAdminPort();
+  const adminB = nextAdminPort();
+  const relayA = await startRelay({ ADMIN_PORT: String(adminA) }, { dbPath, port: 7919 });
+  t.after(() => relayA.kill());
+  const relayB = await startRelay({ ADMIN_PORT: String(adminB) }, { dbPath, port: 7920 });
+  t.after(() => relayB.kill());
+  await setupAdmin(adminA);
+
+  // Collects what relay B streams until the stream ends.
+  const openStream = async (auth) => {
+    const res = await fetch(`http://127.0.0.1:${adminB}/api/stats/stream`, { headers: { Authorization: auth } });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const stream = { frames: 0, ended: false, cancel: () => reader.cancel().catch(() => {}) };
+    (async () => {
+      try {
+        while (!(await reader.read()).done) stream.frames += 1;
+      } catch {
+        // An aborted stream has ended too.
+      }
+      stream.ended = true;
+    })();
+    assert.ok(await waitFor(() => stream.frames > 0), 'expected an initial stats frame');
+    return stream;
+  };
+  // A new connection makes relay B push a frame, which is when it checks.
+  const pushFrame = async () => (await connect(7920)).ws.close();
+
+  const before = await openStream(adminAuth());
+  const seen = before.frames;
+  await pushFrame();
+  assert.ok(await waitFor(() => before.frames > seen), 'expected the stream to deliver while its credentials are current');
+  assert.equal(before.ended, false);
+
+  const rotated = await adminFetch(adminA, '/api/credentials', {
+    method: 'POST',
+    headers: { Authorization: adminAuth(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'operator', password: 'new-passw0rd' }),
+  });
+  assert.equal(rotated.res.status, 200);
+  await pushFrame();
+  assert.ok(await waitFor(() => before.ended, 5000), 'relay B must close a stream opened with the old password');
+
+  // A stream opened with the new pair stays open.
+  const after = await openStream('Basic ' + Buffer.from('operator:new-passw0rd').toString('base64'));
+  const seenAfter = after.frames;
+  await pushFrame();
+  assert.ok(await waitFor(() => after.frames > seenAfter), 'expected the new stream to keep delivering');
+  assert.equal(after.ended, false);
+  await after.cancel();
+});
+
 test('admin API: reads settings, applies changes to enforcement, rejects invalid values', async (t) => {
   const adminPort = nextAdminPort();
   const relay = await startRelay({ ADMIN_PORT: String(adminPort) });
