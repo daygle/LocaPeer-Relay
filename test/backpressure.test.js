@@ -324,3 +324,58 @@ test('stored events wait for the client to answer a ping, however many subscript
   }
   ws.close();
 });
+
+test('replacing a subscription that waits for a pong releases the events it held', async (t) => {
+  const adminPort = nextAdminPort();
+  const relay = await startRelay({
+    ADMIN_PORT: String(adminPort),
+    RATE_LIMIT_MESSAGES: '100000',
+    RATE_LIMIT_BURST: '100000',
+  });
+  t.after(() => relay.kill());
+
+  const publisher = await connect();
+  const body = 'x'.repeat(430 * 1024);
+  const events = Array.from({ length: 6 }, (_, i) => makeEvent({ kind: 1040, content: `${i}:${body}` }));
+  for (const e of events) publisher.ws.send(JSON.stringify(['EVENT', e]));
+  assert.ok(
+    await waitFor(() => publisher.messages.filter((m) => m[0] === 'OK' && m[2] === true).length === events.length, 20000),
+    'expected every event to be stored'
+  );
+  publisher.ws.close();
+
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, { autoPong: false });
+  const messages = [];
+  let lastPing;
+  ws.on('message', (buf) => messages.push(JSON.parse(buf.toString())));
+  ws.on('ping', (data) => (lastPing = data));
+  await new Promise((resolve, reject) => ws.on('open', resolve).on('error', reject));
+  const req = (id) => ws.send(JSON.stringify(['REQ', id, { kinds: [1040], limit: 1000 }]));
+  const retainedBytes = async () => {
+    const text = await (await fetch(`http://127.0.0.1:${adminPort}/metrics`)).text();
+    return parseInt(/^relay_req_retained_bytes (\d+)$/m.exec(text)[1], 10);
+  };
+
+  // The first event uses up what may be sent without a pong; everything after it
+  // waits. Each REQ below fetches a page, and the one it replaces must drop its own.
+  req('same');
+  assert.ok(await waitFor(() => lastPing !== undefined), 'expected a ping after the first event');
+  for (let i = 0; i < 60; i++) req('same');
+  req('closed');
+  ws.send(JSON.stringify(['CLOSE', 'closed']));
+  await wait(1000);
+  const retained = await retainedBytes();
+  // One live stream may hold a page of up to 2 MB; 60 abandoned ones held 25 MB.
+  assert.ok(retained > 0, 'expected the live subscription to hold its page');
+  assert.ok(retained < 4 * 1024 * 1024, `expected only the live subscription's page, saw ${retained} bytes`);
+
+  // The live subscription still gets everything once the client answers.
+  const from = messages.length;
+  ws.on('ping', (data) => ws.pong(data));
+  ws.pong(lastPing);
+  assert.ok(await waitFor(() => messages.some((m) => m[0] === 'EOSE' && m[1] === 'same'), 10000), 'expected the last REQ to finish');
+  const got = messages.slice(from).filter((m) => m[0] === 'EVENT' && m[1] === 'same').map((m) => m[2].id);
+  assert.deepEqual(got.sort(), events.map((e) => e.id).sort());
+  assert.equal(await retainedBytes(), 0, 'expected nothing left once every stream ended');
+  ws.close();
+});

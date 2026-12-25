@@ -297,9 +297,10 @@ interface Client {
   // takeSendTurn).
   sendTurn: Promise<void>;
   // Stored-event bytes sent since the last ping that asked for an answer, and
-  // the ping whose pong the next stored event has to wait for.
+  // whether that ping was answered (false: the connection closed first). The
+  // next stored event waits for it.
   unackedBytes: number;
-  ackPing: number;
+  acked: Promise<boolean>;
   // Pings are numbered, and a pong echoes the number (RFC 6455).
   pingSeq: number;
   pongSeq: number;
@@ -771,14 +772,15 @@ function handleEvent(client: Client, data: unknown[]): void {
 }
 
 // Resolve true once the client's send buffer has drained below the low-water
-// mark, or false when the socket is gone. There is no time limit here: how long
+// mark, or false when the socket or the subscription is gone. There is no time limit here: how long
 // a drain takes says how slow the link is, not whether the client is reading.
 // The keepalive terminates a client that has stopped reading.
-function waitForSendBuffer(ws: WebSocket): Promise<boolean> {
+function waitForSendBuffer(client: Client, sub: Subscription): Promise<boolean> {
+  const { ws } = client;
   if (ws.bufferedAmount <= SEND_LOW_WATER_BYTES) return Promise.resolve(true);
   return new Promise((resolve) => {
     const check = (): void => {
-      if (ws.readyState !== WebSocket.OPEN) return resolve(false);
+      if (ws.readyState !== WebSocket.OPEN || !isActive(client, sub)) return resolve(false);
       if (ws.bufferedAmount <= SEND_LOW_WATER_BYTES) return resolve(true);
       setTimeout(check, SEND_DRAIN_POLL_MS);
     };
@@ -840,14 +842,37 @@ function waitForPong(client: Client, seq: number): Promise<boolean> {
 // return the function that passes the turn on. Streams take turns in order, so
 // the limits on queued bytes hold for the connection however many subscriptions
 // it opens, instead of each one queueing its own event on top.
-async function takeSendTurn(client: Client): Promise<() => void> {
+// Null when the subscription ended first; its place in the queue is given up.
+async function takeSendTurn(client: Client, sub: Subscription): Promise<(() => void) | null> {
   const previous = client.sendTurn;
   let release!: () => void;
   client.sendTurn = new Promise((resolve) => {
     release = resolve;
   });
-  await previous;
-  return release;
+  if (await unlessEnded(client, sub, previous.then(() => true))) return release;
+  void previous.then(release);
+  return null;
+}
+
+// False once the subscription was closed or replaced.
+function isActive(client: Client, sub: Subscription): boolean {
+  return client.subs.get(sub.id) === sub;
+}
+
+// The outcome of a wait, or false as soon as the subscription ends. A stream
+// holds a page of events while it waits, so one whose subscription is gone has
+// to let go at once: a client that withholds its pong while it reuses one
+// subscription id would otherwise add a page with every REQ.
+function unlessEnded(client: Client, sub: Subscription, wait: Promise<boolean>): Promise<boolean> {
+  if (!isActive(client, sub)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const finish = (outcome: boolean): void => {
+      sub.cancelWait = undefined;
+      resolve(outcome);
+    };
+    sub.cancelWait = () => finish(false);
+    void wait.then(finish);
+  });
 }
 
 // Stream a stored result set to one subscription a page at a time, releasing
@@ -865,15 +890,15 @@ async function streamStoredEvents(
   try {
     for (;;) {
       // CLOSE, or a new REQ reusing the id, ends this stream.
-      if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
+      if (!isActive(client, sub) || !privateRelayAllows(client)) return;
       if (
         client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
-        !(await waitForSendBuffer(client.ws))
+        !(await waitForSendBuffer(client, sub))
       ) {
         return;
       }
 
-      if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
+      if (!isActive(client, sub) || !privateRelayAllows(client)) return;
       const next = pages.next();
       if (next.done) break;
 
@@ -883,17 +908,18 @@ async function streamStoredEvents(
       client.retainedBytes += held;
       try {
         while (page.length) {
-          const releaseTurn = await takeSendTurn(client);
+          const releaseTurn = await takeSendTurn(client, sub);
+          if (!releaseTurn) return;
           try {
-            if (!(await waitForPong(client, client.ackPing))) return;
+            if (!(await unlessEnded(client, sub, client.acked))) return;
             if (
               client.ws.bufferedAmount > SEND_HIGH_WATER_BYTES &&
-              !(await waitForSendBuffer(client.ws))
+              !(await waitForSendBuffer(client, sub))
             ) {
               return;
             }
             // A CLOSE or replacement could arrive during any of these waits.
-            if (client.subs.get(sub.id) !== sub || !privateRelayAllows(client)) return;
+            if (!isActive(client, sub) || !privateRelayAllows(client)) return;
             const entry = page.pop()!;
             if ((entry.expiresAt === null || entry.expiresAt > Math.floor(Date.now() / 1000)) &&
                 mayDeliver(client, entry.event)) {
@@ -901,7 +927,7 @@ async function streamStoredEvents(
               client.unackedBytes += entry.bytes;
               if (client.unackedBytes >= STREAM_ACK_BYTES) {
                 client.unackedBytes = 0;
-                client.ackPing = sendPing(client);
+                client.acked = waitForPong(client, sendPing(client));
               }
             }
             if (paginated) before = { created_at: entry.event.created_at, id: entry.event.id };
@@ -998,7 +1024,9 @@ function handleReq(client: Client, data: unknown[]): void {
 
   const sub: Subscription = { id: subId, filters, bytes };
   client.filterBytes += bytes - replaced;
+  const previous = client.subs.get(subId);
   client.subs.set(subId, sub);
+  previous?.cancelWait?.();
 
   // Streamed, not awaited: events are read and written a page at a time as the
   // client drains, so the process stays responsive to CLOSE, to EVENTs on other
@@ -1017,6 +1045,7 @@ function handleClose(client: Client, data: unknown[]): void {
   const sub = client.subs.get(subId);
   if (!sub) return;
   client.subs.delete(subId);
+  sub.cancelWait?.();
   client.filterBytes -= sub.bytes;
 }
 
@@ -1401,7 +1430,7 @@ export function createRelay(port: number): http.Server {
       retainedBytes: 0,
       sendTurn: Promise.resolve(),
       unackedBytes: 0,
-      ackPing: 0,
+      acked: Promise.resolve(true),
       pingSeq: 0,
       pongSeq: 0,
       filterBytes: 0,
