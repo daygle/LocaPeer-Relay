@@ -524,6 +524,13 @@ test('admin stats cover connections and buffers from every relay process', { tim
   slow.ws._socket.pause();
   slow.ws.send(JSON.stringify(['REQ', 'cross', { kinds: [1040], limit: 1000 }]));
 
+  // The stored result set waits for the client's pong as retained pages. Live
+  // events do not wait, so publishing to relay B fills its send buffer.
+  const livePublisher = await connectUntilWelcome(7905);
+  for (let i = 0; i < 160; i++) {
+    livePublisher.ws.send(JSON.stringify(['EVENT', makeEvent({ kind: 1040, content: `live ${i}:${body}` })]));
+  }
+
   // Relay A has no paused client and no queued events, so a non-zero value for
   // either gauge can only come from relay B's published stats.
   const remoteBuffered = await waitForMetric(adminA, 'relay_ws_send_buffer_bytes', (v) => v > 0);
@@ -538,6 +545,7 @@ test('admin stats cover connections and buffers from every relay process', { tim
   );
 
   clientA.ws.close();
+  livePublisher.ws.close();
   // The peer is paused, so a close handshake would never complete and ws would
   // keep the test process alive for its 30 s close timeout.
   slow.ws.terminate();
