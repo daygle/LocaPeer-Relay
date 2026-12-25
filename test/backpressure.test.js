@@ -379,3 +379,38 @@ test('replacing a subscription that waits for a pong releases the events it held
   assert.equal(await retainedBytes(), 0, 'expected nothing left once every stream ended');
   ws.close();
 });
+
+test('the keepalive gives a client time to read what was sent before the ping', async (t) => {
+  const relay = await startRelay({ WS_PING_INTERVAL_MS: '1000' });
+  t.after(() => relay.kill());
+
+  const publisher = await connect();
+  const event = makeEvent({ kind: 1040, content: 'x'.repeat(430 * 1024) });
+  publisher.ws.send(JSON.stringify(['EVENT', event]));
+  assert.ok(await waitFor(() => publisher.messages.some((m) => m[0] === 'OK' && m[2] === true)), 'expected the event to be stored');
+
+  // Neither client answers pings. To the relay, one of them may still be busy
+  // reading a large event; the other has nothing to read.
+  const silentClient = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, { autoPong: false });
+    const client = { ws, events: 0, closed: false, lastPing: undefined };
+    ws.on('message', (buf) => (client.events += buf.toString().startsWith('["EVENT"') ? 1 : 0));
+    ws.on('ping', (data) => (client.lastPing = data));
+    ws.on('close', () => (client.closed = true));
+    await new Promise((resolve, reject) => ws.on('open', resolve).on('error', reject));
+    return client;
+  };
+  const reading = await silentClient();
+  reading.ws.send(JSON.stringify(['REQ', 'big', { kinds: [1040] }]));
+  assert.ok(await waitFor(() => reading.events === 1), 'expected the large event');
+  const idle = await silentClient();
+
+  assert.ok(await waitFor(() => idle.closed, 5000), 'expected a silent client with nothing to read to be dropped');
+  await wait(2500); // several more ping rounds
+  assert.equal(reading.closed, false, 'a client with a large event to read must get more time');
+
+  // Once it has answered, it has nothing left to read, so silence counts again.
+  reading.ws.pong(reading.lastPing);
+  assert.ok(await waitFor(() => reading.closed, 5000), 'expected the client to be dropped once it had caught up');
+  publisher.ws.close();
+});
