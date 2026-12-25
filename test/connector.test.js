@@ -16,11 +16,12 @@ const ARCH =
 const ASSET = `cloudflared-linux-${ARCH}`;
 
 // Stands in for GitHub: the latest release, the release metadata with the asset
-// digest, and the download itself (optionally tampered with).
-function fakeGitHub({ tamper = false } = {}) {
+// digest, and the download itself (optionally tampered with, or held back until
+// the `hold` promise resolves).
+function fakeGitHub({ tamper = false, hold } = {}) {
   const body = Buffer.from(`#!/bin/sh\necho "cloudflared version ${TEST_VERSION} (fake)"\n`);
   const digest = 'sha256:' + createHash('sha256').update(body).digest('hex');
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = (req.url || '/').split('?')[0];
     if (url === '/releases/latest') {
       res.setHeader('Content-Type', 'application/json');
@@ -40,6 +41,8 @@ function fakeGitHub({ tamper = false } = {}) {
       return;
     }
     if (url === `/download/${TEST_VERSION}/${ASSET}`) {
+      server.emit('download');
+      await hold;
       res.setHeader('Content-Type', 'application/octet-stream');
       res.end(tamper ? Buffer.concat([body, Buffer.from('# tampered\n')]) : body);
       return;
@@ -54,9 +57,9 @@ function fakeGitHub({ tamper = false } = {}) {
   });
 }
 
-async function connectorRelay(t, { tamper = false, ...extra } = {}) {
+async function connectorRelay(t, { tamper = false, hold, ...extra } = {}) {
   const adminPort = nextAdminPort();
-  const github = await fakeGitHub({ tamper });
+  const github = await fakeGitHub({ tamper, hold });
   const dir = path.join(TMP_DIR, `connector-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const relay = await startRelay({
     ADMIN_PORT: String(adminPort),
@@ -150,4 +153,33 @@ test('admin API: connector update refuses bad versions and checksum mismatches',
   assert.equal(fs.existsSync(path.join(dir, 'version')), false, 'a bad download is not activated');
   const leftovers = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.includes('.part-')) : [];
   assert.deepEqual(leftovers, [], 'partial downloads are cleaned up');
+});
+
+test('admin API: the connector cannot be reset while an update is running', async (t) => {
+  let release;
+  const hold = new Promise((resolve) => (release = resolve));
+  const { adminPort, dir, github } = await connectorRelay(t, { hold });
+  t.after(() => release()); // a failed assertion must not leave the download hanging
+  const headers = { Authorization: adminAuth(), 'Content-Type': 'application/json' };
+  const reset = () => adminFetch(adminPort, '/api/connector', { method: 'DELETE', headers });
+
+  const downloading = new Promise((resolve) => github.server.once('download', resolve));
+  const install = adminFetch(adminPort, '/api/connector', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ version: TEST_VERSION }),
+  });
+  await downloading;
+
+  const refused = await reset();
+  assert.equal(refused.res.status, 409);
+  assert.match(refused.body.error, /already running/i);
+
+  // The update finishes as if nothing happened, and then a reset works.
+  release();
+  const installed = await install;
+  assert.equal(installed.res.status, 200, `install failed: ${JSON.stringify(installed.body)}`);
+  assert.equal(fs.readFileSync(path.join(dir, 'version'), 'utf8').trim(), TEST_VERSION);
+  assert.equal((await reset()).res.status, 200);
+  assert.equal(fs.existsSync(path.join(dir, 'version')), false);
 });
