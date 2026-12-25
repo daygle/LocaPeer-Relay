@@ -215,7 +215,7 @@ export const SETTING_DEFS: SettingDef[] = [
     max: 1048576,
     group: 'Events & Queries',
     label: 'Max Event Size (Bytes)',
-    help: 'Largest serialized event that will be accepted. LocaPeer image and file messages need ~310 KB; keep this at 512 KB or more.',
+    help: 'Largest serialized event that will be accepted. LocaPeer image and file messages wrap to about 430 KB; keep this at 512 KB or more.',
   },
   {
     key: 'WS_PING_INTERVAL_MS',

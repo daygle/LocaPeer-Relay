@@ -38,12 +38,14 @@ export function isHex64(value: unknown): value is string {
 
 // NIP-40: the first "expiration" tag carries a unix timestamp. A malformed
 // value is ignored, as the NIP allows, so a bad tag cannot make an event
-// un-storable.
+// un-storable. Only a plain decimal timestamp counts: Number('') and
+// Number(' ') are 0, and Number('0x10') or Number('1e3') are not NIP-40 values.
 export function expirationOf(tags: string[][]): number | null {
   for (const tag of tags) {
     if (tag[0] !== 'expiration' || tag.length < 2) continue;
+    if (!/^\d+$/.test(tag[1])) return null;
     const value = Number(tag[1]);
-    return Number.isInteger(value) && value >= 0 ? value : null;
+    return Number.isSafeInteger(value) ? value : null;
   }
   return null;
 }

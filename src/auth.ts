@@ -57,6 +57,15 @@ export function isAdminConfigured(): boolean {
   return Boolean(getSettingValue(KEY_HASH));
 }
 
+// Changes whenever the stored administrator credentials change. A live stats
+// stream records it when it opens, so a rotation made in another relay process
+// also ends streams that were authorised with the old password.
+export function adminCredentialsStamp(): string {
+  const username = getSettingValue(KEY_USERNAME) ?? '';
+  const hash = getSettingValue(KEY_HASH) ?? '';
+  return crypto.createHash('sha256').update(username).update('\0').update(hash).digest('hex');
+}
+
 export interface SetupError {
   field: string;
   message: string;

@@ -294,10 +294,10 @@ test('ignores CF-Connecting-IP when TRUST_CF_CONNECTING_IP is 0', async (t) => {
 
 test('isPrivateAddress only trusts loopback and private ranges', () => {
   const { isPrivateAddress } = require('../dist/clientip.js');
-  for (const ip of ['127.0.0.1', '::1', '::ffff:127.0.0.1', '10.1.2.3', '172.18.0.5', '::ffff:172.18.0.5', '192.168.1.10', 'fd00::1']) {
+  for (const ip of ['127.0.0.1', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', '10.1.2.3', '172.18.0.5', '::ffff:172.18.0.5', '192.168.1.10', 'fd00::1', 'fc00::1']) {
     assert.equal(isPrivateAddress(ip), true, ip);
   }
-  for (const ip of ['8.8.8.8', '172.32.0.1', '203.0.113.1', '::ffff:8.8.8.8', '2606:4700::1', 'unknown']) {
+  for (const ip of ['8.8.8.8', '172.32.0.1', '203.0.113.1', '::ffff:8.8.8.8', '2606:4700::1', 'fc0::1', 'fc1::1', 'unknown']) {
     assert.equal(isPrivateAddress(ip), false, ip);
   }
 });

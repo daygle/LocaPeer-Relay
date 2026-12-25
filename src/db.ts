@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { NostrEvent, Filter } from './types';
 import { isTagFilterKey } from './filter';
-import { expirationOf } from './verify';
+import { expirationOf, isHex64 } from './verify';
 import { error } from './log';
 
 export const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'relay.db');
@@ -254,7 +254,16 @@ const backfillExpirationScan = db.prepare(
 const backfillExpirationBatch = db.transaction((afterRowid: number, batchSize: number) => {
   const rows = backfillExpirationScan.all(afterRowid, batchSize) as Array<{ rid: number; id: string; tags: string }>;
   for (const row of rows) {
-    const expiresAt = expirationOf(JSON.parse(row.tags) as string[][]);
+    let expiresAt: number | null;
+    try {
+      const tags = JSON.parse(row.tags) as unknown;
+      expiresAt = Array.isArray(tags) ? expirationOf(tags as string[][]) : null;
+    } catch {
+      // Skip a legacy row whose tags cannot be parsed, so one bad row cannot
+      // stall the backfill of every row after it. Insert errors still throw so
+      // the transaction rolls back and the batch is retried.
+      continue;
+    }
     if (expiresAt !== null) insertEventExpiration.run(row.id, expiresAt);
   }
   return { processed: rows.length, lastRowid: rows.length ? rows[rows.length - 1].rid : afterRowid };
@@ -674,7 +683,7 @@ function parseAddress(value: string): { kind: number; pubkey: string; d: string 
   if (first <= 0 || second < 0) return null;
   const kind = Number(value.slice(0, first));
   const pubkey = value.slice(first + 1, second);
-  if (!Number.isInteger(kind) || kind < 0 || String(kind) !== value.slice(0, first) || pubkey.length !== 64) return null;
+  if (!Number.isInteger(kind) || kind < 0 || String(kind) !== value.slice(0, first) || !isHex64(pubkey)) return null;
   return { kind, pubkey, d: value.slice(second + 1) };
 }
 

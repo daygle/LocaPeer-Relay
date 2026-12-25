@@ -49,6 +49,7 @@ export interface TunnelStatus {
 }
 
 function readInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
   const value = Number(raw);
   if (!Number.isInteger(value)) return fallback;
   return Math.min(max, Math.max(min, value));

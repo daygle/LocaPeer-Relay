@@ -188,3 +188,13 @@ test('NIP-40: the expiration backfill records completion so restarts skip the sc
   assert.equal(eventRows, 1, 'the seeded event should be left alone once the scan is recorded');
 });
 
+test('NIP-40: malformed expiration tags are ignored rather than read as numbers', () => {
+  const { expirationOf } = require('../dist/verify.js');
+  for (const bad of ['', ' ', '0x10', '+5', '1e3', '1.5', '-1', '999999999999999999999']) {
+    assert.equal(expirationOf([['expiration', bad]]), null, `expected ${JSON.stringify(bad)} to be ignored`);
+  }
+  assert.equal(expirationOf([['expiration', '1700000000']]), 1700000000);
+  assert.equal(expirationOf([['expiration'], ['expiration', '42']]), 42);
+  assert.equal(expirationOf([['expiration', ''], ['expiration', '42']]), null);
+});
+
