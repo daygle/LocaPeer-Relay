@@ -28,10 +28,10 @@ const MAX_FUTURE_SKEW_SECONDS = 15 * 60;
 const RATE_LIMIT_MAX_VIOLATIONS = 10;
 
 // Outbound flow control for REQ result sets. A LocaPeer catch-up can ask for
-// 1000 events whose bodies are ~310 KB each (inline images and files), so the
-// result set is ~300 MB. Without a guard, a client that stops reading makes ws
-// queue every frame in the relay's heap. Stop writing once this much is queued
-// in the send buffer and resume when it drains.
+// 1000 events whose bodies are up to ~430 KB each (inline images and files), so
+// the result set can reach ~430 MB. Without a guard, a client that stops
+// reading makes ws queue every frame in the relay's heap. Stop writing once
+// this much is queued in the send buffer and resume when it drains.
 const SEND_HIGH_WATER_BYTES = 1024 * 1024;
 const SEND_LOW_WATER_BYTES = 256 * 1024;
 const SEND_DRAIN_POLL_MS = 25;
@@ -88,7 +88,7 @@ const VACUUM_PAGES_PER_RUN = 50_000; // ~200 MB per run at 4 KiB pages
 let lastMaintenanceCheck = 0;
 let maintenanceRunning = false;
 
-// Stored event sizes for rows written before the size column existed are filled
+// Stored event sizes for rows written before the size table existed are filled
 // in after startup, in batches, so an upgraded database serves traffic while the
 // backlog is converted.
 const SIZE_BACKFILL_BATCH = 500;

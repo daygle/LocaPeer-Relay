@@ -1,6 +1,6 @@
 'use strict';
 
-// The account paths share one queue for scrypt derivations (four running, eight
+// The account paths share one queue for scrypt derivations (one running, eight
 // waiting). A burst big enough to fill it must come back as an error result, not
 // as a rejected promise: a rejection would unwind into the request handler and
 // answer 500 instead of telling the panel what happened.
@@ -29,7 +29,7 @@ process.on('exit', () => {
 });
 
 test('createAdminAccount: a full hash queue is an error result, not a rejection', async () => {
-  // 30 at once against a queue of 12 (four running, eight waiting).
+  // 30 at once against a queue of 9 (one running, eight waiting).
   const attempts = await Promise.all(
     Array.from({ length: 30 }, () => createAdminAccount('admin', 'passw0rd12'))
   );

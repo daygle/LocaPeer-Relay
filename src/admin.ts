@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { settings, SETTING_DEFS } from './settings';
 import { countEvents, getDbSizeBytes, getDbSpaceStats, getReclaimedBytes, countLiveConnections, countLiveConnectionsByIp, getSharedMaxConnections, getOtherProcessStats, auditLog, getAuditLog, countAuditLog, AUDIT_RETENTION_ROWS, listActiveBans, countActiveBans, unbanIp } from './db';
 import { getMaxConnectionsSeen, getBufferedSendBytes, getRetainedReqBytes, PROCESS_ID, RELAY_VERSION, relayEvents } from './relay';
-import { isAdminConfigured, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
+import { isAdminConfigured, adminCredentialsStamp, createAdminAccount, changeAdminCredentials, verifyAdmin } from './auth';
 import { getRecentIssues, log, error } from './log';
 import { ConnectorError, ensureConnectorDir, getConnectorState, installConnector, resetConnector, type ConnectorState } from './connector';
 import { getTunnelStatus, startTunnelMonitor, type TunnelStatus } from './tunnel';
@@ -21,8 +21,11 @@ const FAVICON_PATH = path.join(__dirname, '..', 'admin', 'favicon.svg');
 
 // Server-Sent Events clients for live stats. The relay emits 'stats' on
 // connection open/close and event save; we push a fresh frame to every
-// subscriber, plus a keepalive comment so idle connections survive NATs.
-const sseClients = new Set<http.ServerResponse>();
+// subscriber, plus a keepalive comment so idle connections survive NATs. Each
+// entry records the credential stamp it was authorised with; a stream whose
+// stamp no longer matches is closed, even when the credentials were rotated
+// by another relay process sharing the database.
+const sseClients = new Map<http.ServerResponse, string>();
 const STARTED_AT = Date.now();
 const SSE_HEARTBEAT_MS = 30_000;
 // Minimum spacing between stats frames. Every stored event emits 'stats', and
@@ -298,13 +301,32 @@ function getStats(): Record<string, unknown> {
 
 let statsBroadcastTimer: NodeJS.Timeout | null = null;
 
+function endStatsStream(res: http.ServerResponse): void {
+  sseClients.delete(res);
+  try {
+    res.end();
+  } catch {
+    // The 'close' handler removes clients that are already gone.
+  }
+}
+
+// End streams opened with credentials that are no longer current. Runs on every
+// broadcast and heartbeat so a rotation made by another relay process closes
+// them too.
+function closeRevokedStatsStreams(stamp: string): void {
+  for (const [res, clientStamp] of sseClients) {
+    if (clientStamp !== stamp) endStatsStream(res);
+  }
+}
+
 function broadcastStats(): void {
   if (sseClients.size === 0 || statsBroadcastTimer) return;
   statsBroadcastTimer = setTimeout(() => {
     statsBroadcastTimer = null;
     if (sseClients.size === 0) return;
+    closeRevokedStatsStreams(adminCredentialsStamp());
     const frame = `event: stats\ndata: ${JSON.stringify(getStats())}\n\n`;
-    for (const res of sseClients) {
+    for (const res of sseClients.keys()) {
       try {
         if (res.writableNeedDrain) {
           res.destroy();
@@ -328,25 +350,23 @@ relayEvents.on('stats', broadcastStats);
 // own pair resumes, and one still using the old password is refused at the
 // gate.
 function closeStatsStreams(): void {
-  for (const res of sseClients) {
-    try {
-      res.end();
-    } catch {
-      // The 'close' handler removes clients that are already gone.
-    }
-  }
-  sseClients.clear();
+  for (const res of [...sseClients.keys()]) endStatsStream(res);
 }
 
 // Keep SSE connections alive through idle NAT/proxy timeouts and refresh what
 // changes without a relay event: tunnel state, expired bans, db size. The panel
-// treats a longer silence than a few of these as a dead connection.
+// treats a longer silence than a few of these as a dead connection. A stream
+// whose credentials were rotated by another relay process is closed here too,
+// within one heartbeat.
 setInterval(() => {
-  for (const res of sseClients) {
-    try {
-      res.write(': ping\n\n');
-    } catch {
-      // handled on 'close'
+  if (sseClients.size > 0) {
+    closeRevokedStatsStreams(adminCredentialsStamp());
+    for (const res of sseClients.keys()) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        // handled on 'close'
+      }
     }
   }
   broadcastStats();
@@ -566,6 +586,10 @@ export function startAdminServer(): http.Server {
       // failure counter: a panel burst must not lock out the administrator who
       // sent it.
       const creds = parseBasicAuth(req);
+      // Captured before verification so a stream opened with an older pair can
+      // never be labelled as current if the credentials rotate during hashing.
+      const isStatsStream = req.method === 'GET' && pathname === '/api/stats/stream';
+      const credStamp = isStatsStream ? adminCredentialsStamp() : '';
       const result = creds ? await verifyAdmin(creds.username, creds.password) : 'denied';
       if (result === 'busy') {
         sendJson(
@@ -603,7 +627,7 @@ export function startAdminServer(): http.Server {
         });
         res.flushHeaders();
         res.write(`event: stats\ndata: ${JSON.stringify(getStats())}\n\n`);
-        sseClients.add(res);
+        sseClients.set(res, credStamp);
         req.on('close', () => {
           sseClients.delete(res);
           res.end();

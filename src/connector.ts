@@ -197,7 +197,9 @@ function writeVersionFile(tag: string): void {
   try {
     fs.chownSync(tmp, 65532, 65532);
   } catch {
-    // Not running as root: the container can still read the file.
+    // Not running as root (e.g. bare-metal dev): keep the file readable even
+    // under a restrictive umask so the connector can still read the version.
+    fs.chmodSync(tmp, 0o644);
   }
   fs.renameSync(tmp, VERSION_FILE);
 }
@@ -282,6 +284,7 @@ export async function installConnector(version: unknown): Promise<ConnectorState
 // Removes the panel-installed release so the connector falls back to the binary
 // baked into its image. A later install downloads it again.
 export async function resetConnector(): Promise<ConnectorState> {
+  if (installInFlight) throw new ConnectorError(409, 'A connector update is already running.');
   try {
     fs.rmSync(VERSION_FILE, { force: true });
     fs.rmSync(BINARY_PATH, { force: true });

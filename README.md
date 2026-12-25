@@ -1,6 +1,6 @@
 # LocaPeer Relay
 
-A self-hostable [Nostr](https://nostr.com) relay built for [LocaPeer](https://github.com/daygle/LocaPeer). Implements [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) event deletion, [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md) relay information [NIP-40](https://github.com/nostr-protocol/nips/blob/master/40.md) event expiration and [NIP-42](https://github.com/nostr-protocol/nips/blob/master/42.md) authentication, and stores events in a local SQLite database. [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md) gift wraps, which LocaPeer sends every event in, are served only to the recipient once it has signed in with NIP-42 (see [Gift wraps](#gift-wraps)). Replaceable and addressable events follow NIP-01: only the newest version per author (and `d` tag) is kept, and an older version sent later is refused. Ephemeral events (kinds 20000-29999) are forwarded to live subscribers but never stored.
+A self-hostable [Nostr](https://nostr.com) relay built for [LocaPeer](https://github.com/daygle/LocaPeer). Implements [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) event deletion, [NIP-11](https://github.com/nostr-protocol/nips/blob/master/11.md) relay information, [NIP-40](https://github.com/nostr-protocol/nips/blob/master/40.md) event expiration and [NIP-42](https://github.com/nostr-protocol/nips/blob/master/42.md) authentication, and stores events in a local SQLite database. [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md) gift wraps, which LocaPeer sends every event in, are served only to the recipient once it has signed in with NIP-42 (see [Gift wraps](#gift-wraps)). Replaceable and addressable events follow NIP-01: only the newest version per author (and `d` tag) is kept, and an older version sent later is refused. Ephemeral events (kinds 20000-29999) are forwarded to live subscribers but never stored.
 
 ## Quick start with Docker (recommended)
 
@@ -30,7 +30,7 @@ in the [administrator panel](#admin-panel).
 | `MAX_FILTERS` | `10` | Max filters per REQ message |
 | `MAX_EVENT_TAGS` | `2500` | Max tags per event |
 | `MAX_FILTER_ARRAY` | `100` | Max values per filter array (`ids`, `authors`, `kinds`, `#tags`) |
-| `MAX_EVENT_SIZE` | `524288` | Max serialized event size in bytes. LocaPeer sends images and files inline in encrypted DMs (~310 KB per event), so keep this at 512 KB or more |
+| `MAX_EVENT_SIZE` | `524288` | Max serialized event size in bytes. LocaPeer image and file messages wrap to about 430 KB, so keep this at 512 KB or more |
 | `MAX_CONNECTIONS` | `100` | Global max concurrent connections across all relay processes sharing the same database; extra connections are rejected |
 | `MAX_CONNECTIONS_PER_IP` | `25` | Max concurrent connections from a single IP across all relay processes sharing the database |
 | `IP_CONNECT_RATE` | `5` | Max new connections per second from a single IP (token refill rate, shared across processes) |
@@ -258,7 +258,7 @@ process. The panel retains short summaries in memory and clears them on
 restart. For full diagnostics or Cloudflare Tunnel logs, use
 `docker compose --profile tunnel logs relay cloudflared`.
 
-Open **Audit** for the events the authenticated `GET /api/audit` endpoint
+Open **Activity → Audit Log** for the events the authenticated `GET /api/audit` endpoint
 returns: logins, bans, settings changes, credential changes and connector
 updates, newest first, 50 per page. The table is capped at 1,000 entries;
 older entries are pruned as new ones are written, so it cannot grow without
@@ -498,9 +498,9 @@ events.
 
 ### Administrator login protection
 
-The administrator API throttles failed logins per IP: 5 failures in a row lock
-that IP out for 15 minutes (a 429 with `Retry-After`). Successful logins
-reset the counter.
+The administrator API throttles failed logins per IP: 5 failures within 10
+minutes lock that IP out for 15 minutes (a 429 with `Retry-After`). Successful
+logins reset the counter.
 
 ## Reverse proxy with HAProxy (recommended)
 
@@ -607,7 +607,7 @@ Notes:
   check for or install a release; without it the rest of the panel works and
   the connector keeps its current version.
 - Cloudflare closes WebSocket connections that are idle for roughly 100
-  seconds. The relay now sends ping frames every `WS_PING_INTERVAL_MS`
+  seconds. The relay sends ping frames every `WS_PING_INTERVAL_MS`
   (default 75s) to keep connections alive through the tunnel.
 - If the tunnel is your only public entry point, remove the `ports:` mapping
   from the `relay` service so port 7777 is not exposed on your LAN, and you
