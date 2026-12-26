@@ -47,7 +47,7 @@ in the [administrator panel](#admin-panel).
 | `AUTOBAN_WINDOW_SECONDS` | `300` | Window in which strikes add up |
 | `AUTOBAN_DURATION_MINUTES` | `60` | First ban length; each repeat within 7 days doubles it, up to 7 days |
 | `BANLIST_TOKEN` | *(empty)* | If set, `/api/banlist.txt` requires `?token=<value>` |
-| `WS_PING_INTERVAL_MS` | `75000` | How often the relay sends WebSocket ping frames; clients that do not answer are disconnected, after extra time (up to 10 minutes) if they still have a lot of data to read. Keeps idle connections alive through intermediaries (e.g. Cloudflare) that drop silent connections. Keep it under 100 seconds behind Cloudflare; shorter intervals cost phones more battery |
+| `WS_PING_INTERVAL_MS` | `75000` | How often the relay sends WebSocket ping frames; clients that do not answer are disconnected, after extra time (up to 10 minutes) if they still have a lot of data to read or are in the middle of sending. Keeps idle connections alive through intermediaries (e.g. Cloudflare) that drop silent connections. Keep it under 100 seconds behind Cloudflare; shorter intervals cost phones more battery |
 | `ADMIN_PORT` | `8080` | Administrator panel HTTP port (internal/LAN access only) |
 | `ADMIN_HOST` | `0.0.0.0` | Address the administrator panel binds to |
 | `TUNNEL_ENV_PATH` | `<db dir>/tunnel.env` | Where the administrator panel writes the Cloudflare tunnel token for the cloudflared container |
