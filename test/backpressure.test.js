@@ -2,6 +2,8 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const net = require('net');
 const WebSocket = require('ws');
 
 const { PORT, makeEvent, startRelay, connect, wait, waitFor } = require('./helpers');
@@ -413,4 +415,43 @@ test('the keepalive gives a client time to read what was sent before the ping', 
   reading.ws.pong(reading.lastPing);
   assert.ok(await waitFor(() => reading.closed, 5000), 'expected the client to be dropped once it had caught up');
   publisher.ws.close();
+});
+
+test('the keepalive lets a client finish a slow upload', async (t) => {
+  const relay = await startRelay({ WS_PING_INTERVAL_MS: '1000' });
+  t.after(() => relay.kill());
+
+  // A raw socket, to send one message a little at a time. Like a real client,
+  // it cannot answer a ping in the middle of it.
+  const slowClient = async (message) => {
+    const socket = net.connect(PORT, '127.0.0.1');
+    const client = { socket, received: '', closed: false };
+    socket.on('data', (buf) => (client.received += buf.toString('latin1')));
+    socket.on('error', () => {});
+    socket.on('close', () => (client.closed = true));
+    socket.write('GET / HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\n\r\n`);
+    assert.ok(await waitFor(() => client.received.includes('101 Switching Protocols')), 'expected the upgrade');
+    const header = Buffer.alloc(14); // one text frame, masked with zeros
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(message.length), 2);
+    socket.write(header);
+    return client;
+  };
+  const upload = Buffer.from(JSON.stringify(['EVENT', makeEvent({ kind: 1040, content: 'x'.repeat(100 * 1024) })]));
+  const uploading = await slowClient(upload);
+  const stalled = await slowClient(upload);
+  stalled.socket.write(upload.subarray(0, 50 * 1024));
+
+  const chunk = Math.ceil(upload.length / 25);
+  for (let i = 0; i < upload.length && !uploading.closed; i += chunk) {
+    uploading.socket.write(upload.subarray(i, i + chunk));
+    await wait(200); // about five ping rounds in all
+  }
+  assert.ok(await waitFor(() => /"OK","[0-9a-f]+",true/.test(uploading.received)), 'expected the slow upload to be accepted');
+  assert.equal(stalled.closed, true, 'a client that stopped halfway must be dropped');
+
+  // Having sent everything, it no longer has a reason not to answer.
+  assert.ok(await waitFor(() => uploading.closed, 5000), 'expected the client to be dropped once it was done');
 });

@@ -49,6 +49,10 @@ const STREAM_ACK_BYTES = 256 * 1024;
 // it takes silence to mean the client is gone.
 const KEEPALIVE_MIN_BYTES_PER_SECOND = 2 * 1024;
 const KEEPALIVE_MAX_PATIENCE_MS = 10 * 60 * 1000;
+// Nor can a client answer in the middle of a message it is sending. One that
+// sent at least this much since the last round gets more time, up to the same
+// limit.
+const KEEPALIVE_MIN_UPLOAD_BYTES = 1024;
 // Last-resort cap for frames outside a REQ stream (broadcast, notices): a
 // connection queued past this is a dead reader, not a slow one.
 const SEND_BUFFER_HARD_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -318,8 +322,11 @@ interface Client {
   // have to read before it can answer.
   pendingPings: Array<{ seq: number; bytes: number }>;
   readBytes: number;
-  // When the keepalive may give up on its last ping.
+  // When the keepalive sent its last ping, and when it may give up on it.
+  pingedAt: number;
   patientUntil: number;
+  // The socket's bytesRead at the last keepalive round.
+  receivedBytes: number;
   // Serialized size of the filters held in subs (see SUB_FILTER_BYTES_PER_CONNECTION).
   filterBytes: number;
   ip: string;
@@ -1313,14 +1320,19 @@ export function createRelay(port: number): http.Server {
 
   // WebSocket-level keepalive: ping every client, and terminate any that did
   // not answer the previous ping (gone or wedged) once it had time to read what
-  // was sent before it. terminate() fires the 'close' handler, which releases
+  // was sent before it and to finish what it is sending. terminate() fires the 'close' handler, which releases
   // the connection lease and cleans up. The interval is re-read from settings on
   // every round, so admin panel changes apply without a restart.
   function pingRound(): void {
     for (const client of clients) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
+      const now = Date.now();
+      const received = client.socket.bytesRead;
+      const sending = received - client.receivedBytes >= KEEPALIVE_MIN_UPLOAD_BYTES;
+      client.receivedBytes = received;
       if (!client.alive) {
-        if (Date.now() < client.patientUntil) continue;
+        if (now < client.patientUntil) continue;
+        if (sending && now - client.pingedAt < KEEPALIVE_MAX_PATIENCE_MS) continue;
         try {
           client.ws.terminate();
         } catch (err) {
@@ -1331,7 +1343,8 @@ export function createRelay(port: number): http.Server {
       client.alive = false;
       try {
         const unread = client.socket.bytesWritten - client.readBytes;
-        client.patientUntil = Date.now() +
+        client.pingedAt = now;
+        client.patientUntil = now +
           Math.min(KEEPALIVE_MAX_PATIENCE_MS, (unread / KEEPALIVE_MIN_BYTES_PER_SECOND) * 1000);
         sendPing(client);
       } catch (err) {
@@ -1468,7 +1481,9 @@ export function createRelay(port: number): http.Server {
       pongSeq: 0,
       pendingPings: [],
       readBytes: 0,
+      pingedAt: 0,
       patientUntil: 0,
+      receivedBytes: 0,
       filterBytes: 0,
       tokens: settings.getInt('RATE_LIMIT_BURST'),
       lastRefill: Date.now(),
