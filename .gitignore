@@ -7,3 +7,22 @@ test/.tmp/
 .env
 relay.env
 backups/
+
+# Secrets and private keys
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build and test output
+coverage/
+*.tsbuildinfo
+
+# Editor, system and log files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+*.log
